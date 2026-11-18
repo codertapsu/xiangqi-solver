@@ -9,6 +9,7 @@ import {
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
+import { LruCache } from '../../../common/utils/lru-cache';
 import { describeFetchError } from './fetch-error.util';
 import {
   DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
@@ -26,6 +27,12 @@ const DEFAULT_BASE_URL = 'http://127.0.0.1:5612';
 const DEFAULT_TIMEOUT_MS = 180_000;
 /** The answer is small, but thinking counts against `max_tokens` too. */
 const DEFAULT_MAX_TOKENS = 16_384;
+/** Reads a conversation takes before its folder starts a fresh one. */
+const DEFAULT_READS_PER_CONVERSATION = 20;
+/** Folders whose reads are counted at once; past it, the one used longest ago counts again. */
+const COUNTED_FOLDERS = 1_000;
+/** How long forgetting a full conversation may hold up the read that follows it. */
+const FORGET_TIMEOUT_MS = 5_000;
 
 /** The Claude API version the requests are written against. */
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -81,6 +88,14 @@ interface ReadSettings {
   timeZone?: string;
   /** LOCAL_CLAUDE_CLIENT_ID: the `X-Client-Id` template. */
   clientIdTemplate: string;
+  /** LOCAL_CLAUDE_READS_PER_CONVERSATION; 0 = never start fresh. */
+  readsPerConversation: number;
+}
+
+/** A folder's latest conversation, and how many reads it holds. */
+interface ConversationCount {
+  conversationId: string;
+  reads: number;
 }
 
 /** Where a request goes: its folder, and the conversation to go on in (none = a new one). */
@@ -125,6 +140,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
 }
 
+/** A body as JSON, or undefined when it is empty or not JSON. */
+function parseJson(text: string): unknown {
+  try {
+    return text.trim() ? (JSON.parse(text) as unknown) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The fields of the Claude API's error envelope, where they are strings. */
+function errorOf(payload: unknown): { type?: string; code?: string; message?: string } {
+  const error = isRecord(payload) ? (payload as ClaudeApiErrorEnvelope).error : undefined;
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' ? value : undefined;
+  return { type: text(error?.type), code: text(error?.code), message: text(error?.message) };
+}
+
 /**
  * Vision provider backed by Mother Claude's Claude API (`POST /v1/messages` on
  * its HTTP API server), where Claude Code answers in a bare session: the
@@ -137,8 +169,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * X-Client-Id header"). A read with a device ID also sends
  * `x-conversation-id: latest`, sending only its new image: Mother Claude goes
  * on in that folder's latest conversation with the same settings, or starts
- * one. Nothing is kept here, so a restart changes nothing. Two reads get a
- * one-off conversation instead: one without a device ID (strangers are never
+ * one. Only read counts are kept here, so a restart changes little. Two reads
+ * get a one-off conversation instead: one without a device ID (strangers are never
  * merged), and one on an override model (a second opinion on the same image,
  * which must not see the first read's answer or the day's earlier boards).
  * `latest` never picks a conversation begun without it, so a one-off leaves the
@@ -148,6 +180,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * A folder's reads run one at a time, so a device never collides with itself
  * (409) on its own conversation.
+ *
+ * **Starting fresh.** Once a folder's conversation holds
+ * LOCAL_CLAUDE_READS_PER_CONVERSATION reads, the folder's next read first
+ * forgets it (`DELETE /v1/conversations/{id}`; its transcript stays on Mother
+ * Claude's computer), so that read's `latest` begins a fresh conversation and
+ * a busy device's day doesn't slow down as it grows. The reads are counted in
+ * memory: a restart counts again.
  *
  * **Never retried.** A read is a turn, and a turn is never sent twice: a
  * connection failure can leave one running even when this process never saw
@@ -166,6 +205,8 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
 
   /** The last read queued per folder; the next one waits for it. */
   private readonly queues = new Map<string, Promise<void>>();
+  /** Per folder: its latest conversation and the reads it holds. */
+  private readonly counts = new LruCache<ConversationCount>(COUNTED_FOLDERS);
 
   constructor(
     private readonly config: ConfigService,
@@ -200,6 +241,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
         // The template, not the filled-in folder: that names the device.
         clientIdTemplate: settings.clientIdTemplate,
         conversation: latest ? 'latest' : 'one-off',
+        readsPerConversation: settings.readsPerConversation,
         bearerTokenConfigured: Boolean(settings.token),
       })}`,
     );
@@ -227,6 +269,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
       ),
       timeZone: ai?.localClaudeTimeZone?.trim() || undefined,
       clientIdTemplate: ai?.localClaudeClientId?.trim() || DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
+      readsPerConversation: ai?.localClaudeReadsPerConversation ?? DEFAULT_READS_PER_CONVERSATION,
     };
   }
 
@@ -238,11 +281,13 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     deadline: number,
     startedAt: number,
   ): Promise<ExtractBoardStateResult> {
+    await this.startFreshIfFull(clientId, settings, deadline);
     const exchange = await this.post(settings, input, deadline, startedAt, {
       clientId,
       conversationId: LATEST_CONVERSATION,
     });
     if (exchange.status !== 409) {
+      this.count(clientId, exchange);
       return this.answer(exchange, settings, input, startedAt, 'latest');
     }
 
@@ -255,6 +300,94 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     );
     const oneOff = await this.post(settings, input, deadline, startedAt, { clientId });
     return this.answer(oneOff, settings, input, startedAt, 'one-off-busy');
+  }
+
+  /** Counts a read that went on in (or began) the folder's latest conversation. */
+  private count(clientId: string, exchange: Exchange): void {
+    if (!exchange.ok || !exchange.conversationId) return;
+    const counted = this.counts.get(clientId);
+    if (counted?.conversationId === exchange.conversationId) counted.reads += 1;
+    else this.counts.set(clientId, { conversationId: exchange.conversationId, reads: 1 });
+  }
+
+  /**
+   * Once the folder's conversation holds LOCAL_CLAUDE_READS_PER_CONVERSATION
+   * reads, forgets it before this read, so this read's `latest` begins a fresh
+   * one. Best effort: the read goes ahead whatever happens here.
+   */
+  private async startFreshIfFull(
+    clientId: string,
+    settings: ReadSettings,
+    deadline: number,
+  ): Promise<void> {
+    const counted = this.counts.get(clientId);
+    const limit = settings.readsPerConversation;
+    if (limit <= 0 || !counted || counted.reads < limit) return;
+
+    const outcome = await this.forget(clientId, counted, settings, deadline);
+    if (outcome === 'forgotten') {
+      this.counts.delete(clientId);
+    } else if (outcome === 'failed') {
+      // Refused (no key through a tunnel, say) or unreachable: go on in this
+      // conversation, and try again after another round of reads. A busy one
+      // (still ending its last turn) is tried again at the next read.
+      counted.reads = 0;
+    }
+  }
+
+  /**
+   * `DELETE /v1/conversations/{id}` in the read's folder: Mother Claude forgets
+   * the conversation (its record goes and its process closes, its transcript
+   * stays), so the folder's next `latest` begins a new one. Never throws.
+   */
+  private async forget(
+    clientId: string,
+    counted: ConversationCount,
+    settings: ReadSettings,
+    deadline: number,
+  ): Promise<'forgotten' | 'busy' | 'failed'> {
+    const { conversationId, reads } = counted;
+    const budgetMs = Math.min(FORGET_TIMEOUT_MS, deadline - Date.now());
+    if (budgetMs <= 0) return 'busy';
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), budgetMs);
+    timeout.unref?.();
+    try {
+      const response = await fetch(
+        `${settings.baseUrl}/v1/conversations/${encodeURIComponent(conversationId)}`,
+        {
+          method: 'DELETE',
+          headers: this.headersFor(settings, { clientId }),
+          signal: controller.signal,
+        },
+      );
+      const error = errorOf(parseJson(await response.text()));
+      // Mother Claude's own 404: already gone (deleted on its HTTP API page).
+      if (response.ok || (response.status === 404 && error.type === 'not_found_error')) {
+        this.logger.log(
+          `Local Claude conversation ${conversationId} holds ${reads} reads; ` +
+            "starting the folder's next one fresh.",
+        );
+        return 'forgotten';
+      }
+      if (response.status === 409) return 'busy';
+      this.logger.warn(
+        `Local Claude could not forget conversation ${conversationId} to start a fresh one ` +
+          `(HTTP ${response.status}, ${error.code ?? error.type ?? 'unknown_error'}): ` +
+          `${(error.message ?? 'No error detail.').slice(0, 200)} Going on in it; trying ` +
+          'again after another round of reads.',
+      );
+      return 'failed';
+    } catch (err) {
+      this.logger.warn(
+        `Local Claude could not forget conversation ${conversationId} to start a fresh one: ` +
+          `${JSON.stringify(describeFetchError(err))}. Going on in it.`,
+      );
+      return 'failed';
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   /**
@@ -538,13 +671,9 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     input: ExtractBoardStateInput,
     startedAt: number,
   ): ServiceUnavailableException {
-    const envelope = isRecord(exchange.payload)
-      ? (exchange.payload as ClaudeApiErrorEnvelope).error
-      : undefined;
-    const errorType = typeof envelope?.type === 'string' ? envelope.type : undefined;
-    const errorCode = typeof envelope?.code === 'string' ? envelope.code : undefined;
+    const { type: errorType, code: errorCode, message } = errorOf(exchange.payload);
     const reason = errorCode ?? errorType ?? 'unknown_error';
-    const detail = typeof envelope?.message === 'string' ? envelope.message : 'No error detail.';
+    const detail = message ?? 'No error detail.';
 
     const unavailable =
       (errorCode !== undefined && UNAVAILABLE_CODES.has(errorCode)) ||

@@ -106,7 +106,7 @@ export const envSchema = z.object({
   // (YYYY-MM-DD in LOCAL_CLAUDE_TIME_ZONE) and {ip} (the end user's address);
   // up to 6 folders. A read goes on in its folder's latest conversation
   // (x-conversation-id: latest); one without a device ID is a one-off. Blank =
-  // xiangqi-solver/{deviceId}/{date}: one conversation per device per day.
+  // xiangqi-solver/{deviceId}/{date}: a folder per device per day.
   LOCAL_CLAUDE_CLIENT_ID: z
     .string()
     .default(DEFAULT_LOCAL_CLAUDE_CLIENT_ID)
@@ -125,6 +125,13 @@ export const envSchema = z.object({
     .refine((zone) => zone === '' || isTimeZone(zone), {
       message: 'must be an IANA time zone such as Asia/Ho_Chi_Minh, or empty',
     }),
+  // How many reads a conversation takes before its folder's next read starts a
+  // fresh one, so a busy device's day doesn't slow down as it grows. The full
+  // conversation is forgotten (DELETE /v1/conversations/{id}; its transcript
+  // stays on Mother Claude's computer) and `latest` begins anew. Counted in
+  // memory, so a restart counts again; through a tunnel it needs
+  // LOCAL_CLAUDE_TOKEN. 0 = never: one conversation per folder.
+  LOCAL_CLAUDE_READS_PER_CONVERSATION: intFromEnv(20, 0, 10_000),
   // Far shorter than the Codex deadline on purpose: a vision turn should take
   // seconds, and failing fast is what lets the cloud fallback answer while the
   // user is still waiting.

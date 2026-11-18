@@ -44,6 +44,8 @@ export interface AppConfig {
     localClaudeClientId: string;
     /** IANA zone of `{date}` in the client ID; blank = this process's. */
     localClaudeTimeZone: string;
+    /** Reads a conversation takes before the folder starts a fresh one; 0 = never. */
+    localClaudeReadsPerConversation: number;
     localClaudeTimeoutMs: number;
     /** Downscale/recompress uploads to the provider's pixel budget pre-call. */
     visionPreprocess: boolean;
@@ -159,6 +161,7 @@ export function configuration(): { app: AppConfig } {
       localClaudeMaxTokens: env.LOCAL_CLAUDE_MAX_TOKENS,
       localClaudeClientId: env.LOCAL_CLAUDE_CLIENT_ID,
       localClaudeTimeZone: env.LOCAL_CLAUDE_TIME_ZONE,
+      localClaudeReadsPerConversation: env.LOCAL_CLAUDE_READS_PER_CONVERSATION,
       localClaudeTimeoutMs: env.LOCAL_CLAUDE_TIMEOUT_MS,
       visionPreprocess: env.VISION_PREPROCESS,
       visionImageShortSide: env.VISION_IMAGE_SHORT_SIDE,

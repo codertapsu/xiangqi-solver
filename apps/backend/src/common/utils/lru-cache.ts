@@ -26,6 +26,11 @@ export class LruCache<V> {
     }
   }
 
+  /** Drops `key`; whether it was there. */
+  delete(key: string): boolean {
+    return this.map.delete(key);
+  }
+
   get size(): number {
     return this.map.size;
   }

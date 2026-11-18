@@ -83,6 +83,7 @@ Every variable has a safe mock default (see `.env.example`).
 | `LOCAL_CLAUDE_MAX_TOKENS`          | `16384`                        | `max_tokens` of each read (thinking counts too)                             |
 | `LOCAL_CLAUDE_CLIENT_ID`           | `xiangqi-solver/{deviceId}/{date}` | `X-Client-Id` template: each read's folder in Mother Claude, so its conversation (see below) |
 | `LOCAL_CLAUDE_TIME_ZONE`           | _(empty)_                      | IANA zone of `{date}`; empty = the backend's own                            |
+| `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`                        | Reads a conversation takes before its folder starts a fresh one; `0` = never |
 | `LOCAL_CLAUDE_TIMEOUT_MS`          | `180000`                       | Local Claude request deadline (non-streaming requests cap it at 40 s)       |
 | `VISION_PREPROCESS`                | `true`                         | sharp preprocessing (EXIF rotate + downscale + JPEG) before the vision call |
 | `VISION_IMAGE_SHORT_SIDE`          | `768`                          | Downscale budget: shortest side (px)                                        |
@@ -194,8 +195,8 @@ A read with a device ID also sends `x-conversation-id: latest`, with only its
 new image: Mother Claude goes on in the folder's latest conversation with the
 same settings (system prompt, output format, effort and `max_tokens`; not the
 model), or starts one. With the default template that is one conversation per
-device per day, and the HTTP API page lists each device's day as a client.
-Nothing is kept in the backend, so a restart changes nothing.
+device per day (a fresh one every `LOCAL_CLAUDE_READS_PER_CONVERSATION` reads),
+and the HTTP API page lists each device's day as a client.
 
 - A folder's reads run one at a time, so a device never collides with itself on
   its own conversation. A read waiting behind a slow one gives up at its own
@@ -214,6 +215,17 @@ Nothing is kept in the backend, so a restart changes nothing.
   the first read's answer. The cascade does not run on local bridges today.
 - `latest` only goes on in a conversation that `latest` began or went on in, so
   none of these one-offs ever takes the place of a device's day conversation.
+- **Starting fresh.** Once a conversation holds
+  `LOCAL_CLAUDE_READS_PER_CONVERSATION` reads (default 20), the folder's next
+  read first forgets it with `DELETE /v1/conversations/{id}`, so that read's
+  `latest` begins a fresh conversation and a busy device's day doesn't slow
+  down as it grows. Forgetting removes Mother Claude's record (the HTTP API page
+  no longer lists that conversation), while its Claude Code transcript stays on
+  Mother Claude's computer. The reads are counted in memory, so a restart
+  counts again. A busy conversation is tried again at the next read, a refused
+  or failed delete waits another round of reads, and the read itself always
+  goes ahead. Through a tunnel the delete needs `LOCAL_CLAUDE_TOKEN`, whatever
+  the server's Access says. `0` keeps one conversation per folder.
 - The fixed prompt is the system prompt and stays byte-identical, since a
   conversation only goes on under the same one. Each read's message carries the
   image, an instruction to read only that image (earlier boards are history),
