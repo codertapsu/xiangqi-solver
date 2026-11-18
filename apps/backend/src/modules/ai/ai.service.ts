@@ -21,8 +21,12 @@ export type AiProviderName = 'gemini' | 'openai' | 'apikeyfun' | 'mock';
 
 /** Request-scoped inputs that decide whether, and for how long, a local bridge runs. */
 export interface LocalVisionRouting {
-  /** `x-device-id` — matched against the local-vision allowlist. */
+  /** `x-device-id` — matched against the local-vision allowlist, and handed to
+   *  the local bridge (Local Claude groups a device's reads by it). */
   deviceId?: string;
+  /** The end user's IP address, handed to the local bridge only (Local
+   *  Claude's `{ip}` grouping). Never part of the authorization. */
+  clientIp?: string;
   /**
    * Cap on the local attempt, so the cloud fallback can still answer before
    * the client gives up. Unset = the bridge's configured timeout.
@@ -174,7 +178,12 @@ export class AiService {
 
     try {
       return {
-        result: await this.extractVia(local, { ...input, timeoutMs: routing.localBudgetMs }),
+        result: await this.extractVia(local, {
+          ...input,
+          timeoutMs: routing.localBudgetMs,
+          deviceId: routing.deviceId,
+          clientIp: routing.clientIp,
+        }),
         providerName: local.name,
       };
     } catch (err) {
@@ -241,6 +250,8 @@ export class AiService {
       mimeType,
       sideToMoveHint: input.sideToMoveHint,
       timeoutMs: input.timeoutMs,
+      deviceId: input.deviceId,
+      clientIp: input.clientIp,
     };
 
     let result = await impl.extractBoardState(baseInput);

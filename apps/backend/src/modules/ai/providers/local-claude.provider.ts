@@ -10,82 +10,151 @@ import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { describeFetchError } from './fetch-error.util';
+import {
+  DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
+  folderName,
+  resolveClientId,
+} from './local-claude-client-id';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:5612';
 /**
  * A board read is a single vision turn, not a coding task, so it should take
- * seconds. The bridge's own deadline is far longer; failing here well before
- * that is what lets AiService fall back to the cloud provider while the user is
- * still waiting, instead of holding the request open for ten minutes.
+ * seconds (the first read of a conversation also starts a Claude Code process,
+ * a few more). Failing here well before Mother Claude's own deadline is what
+ * lets AiService fall back to the cloud provider while the user is still waiting.
  */
 const DEFAULT_TIMEOUT_MS = 180_000;
-/** Closing the conversation is quick; it must never dominate the request. */
-const CLEANUP_TIMEOUT_MS = 15_000;
+/** The answer is small, but thinking counts against `max_tokens` too. */
+const DEFAULT_MAX_TOKENS = 16_384;
 
-const CLEANUP_WARNING =
-  'Local Claude read the board, but closing its one-time conversation could not be confirmed.';
+/** The Claude API version the requests are written against. */
+const ANTHROPIC_VERSION = '2023-06-01';
+/** Names the conversation to go on in; every answer names the one it went on in. */
+const CONVERSATION_HEADER = 'x-conversation-id';
+/** Goes on in the client folder's latest conversation with the same settings, or starts one. */
+const LATEST_CONVERSATION = 'latest';
+/** The read's folder, when Mother Claude tells clients apart by this header. */
+const CLIENT_HEADER = 'X-Client-Id';
 
 /**
- * Tools the extraction has no use for.
- *
- * Belt and braces: the prompt asks for JSON about an image and needs nothing
- * from the filesystem or the network. Denying them up front means a stray tool
- * call cannot park the turn on an approval prompt that no human is watching for.
- * An unrecognised name is simply ignored by the runtime, and a tool outside this
- * list still cannot hang the request indefinitely — the timeout below bounds it.
+ * The system prompt of every read. It must stay byte-identical from request to
+ * request: `latest` only goes on in a conversation with the same system prompt
+ * (and effort and `max_tokens`), so everything that varies per read goes in the
+ * message instead.
  */
-const DISALLOWED_TOOLS = [
-  'Bash',
-  'Edit',
-  'Write',
-  'NotebookEdit',
-  'Read',
-  'Glob',
-  'Grep',
-  'WebFetch',
-  'WebSearch',
-  'Task',
-  'TodoWrite',
-];
+export const LOCAL_CLAUDE_SYSTEM_PROMPT = `${BOARD_EXTRACTION_PROMPT}
 
-/** `POST /threads` on the bridge. */
-interface ThreadCreated {
-  thread_id?: unknown;
+THIS CONVERSATION
+- It can hold many board reads. Each user message carries ONE new screenshot.
+- Read ONLY the image in the latest user message. Boards in earlier messages are history: never copy, merge, or carry over pieces from them, even when the new position looks similar.`;
+
+/** The text sent with each image; the side hint, when there is one, follows it. */
+const READ_THIS_IMAGE =
+  'Read the board in the image attached to this message, and only that board.';
+
+/**
+ * Mother Claude's own error codes that mean it is not set up for this request
+ * (not started, signed out, a missing or wrong key) rather than that the model
+ * failed.
+ */
+const UNAVAILABLE_CODES = new Set([
+  'bridge_not_started',
+  'claude_login_required',
+  'runtime_unavailable',
+  'messages_api_unconfigured',
+  'api_key_required',
+  'invalid_api_key',
+  'tunneled_request_requires_token',
+  'bridge_exposed_requires_token',
+]);
+/** The Claude API's error types that mean the same. */
+const UNAVAILABLE_TYPES = new Set(['authentication_error', 'permission_error', 'billing_error']);
+
+/** The settings one read runs with. */
+interface ReadSettings {
+  baseUrl: string;
+  token: string;
+  model: string;
+  effort: string;
+  maxTokens: number;
+  timeoutMs: number;
+  timeZone?: string;
+  /** LOCAL_CLAUDE_CLIENT_ID: the `X-Client-Id` template. */
+  clientIdTemplate: string;
 }
 
-/** `POST /threads/{id}/run` on the bridge. */
-interface TurnRun {
-  status?: unknown;
-  result?: {
-    result?: unknown;
-    is_error?: unknown;
-    subtype?: unknown;
-    stop_reason?: unknown;
-  };
+/** Where a request goes: its folder, and the conversation to go on in (none = a new one). */
+interface Target {
+  clientId: string;
+  conversationId?: string;
 }
 
-interface BridgeErrorEnvelope {
-  error?: {
-    code?: unknown;
-    message?: unknown;
-    field?: unknown;
-  };
+/** One request's answer, before it is judged. */
+interface Exchange {
+  status: number;
+  ok: boolean;
+  payload: unknown;
+  /** The conversation the request went on in, as the answer names it. */
+  conversationId?: string;
+  requestId?: string;
 }
 
 /**
- * Vision provider backed by the Mother Claude HTTP bridge.
+ * Which conversation a read went in, for the log: the folder's latest, a
+ * one-off one (a read without a device ID, or on an override model), or a
+ * one-off one because the latest was busy (409).
+ */
+type ConversationUse = 'latest' | 'one-off' | 'one-off-busy';
+
+/** A Claude API message, the answer to a request that does not stream. */
+interface ClaudeMessage {
+  content?: unknown;
+  stop_reason?: unknown;
+}
+
+/** The Claude API's error envelope, with Mother Claude's own `code` when it has one. */
+interface ClaudeApiErrorEnvelope {
+  error?: {
+    type?: unknown;
+    message?: unknown;
+    code?: unknown;
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+/**
+ * Vision provider backed by Mother Claude's Claude API (`POST /v1/messages` on
+ * its HTTP API server), where Claude Code answers in a bare session: the
+ * request's own system prompt, no Claude Code tools, no CLAUDE.md, settings,
+ * hooks or MCP servers.
  *
- * Each extraction owns a conversation for its whole life: create one, run a
- * single turn carrying the prompt and the normalized board image, then close it.
- * The explicit lifecycle is deliberate — the bridge also offers a one-call
- * `POST /chat`, but that endpoint re-points the bridge's *current* conversation,
- * so using it here would silently hijack whichever conversation the operator was
- * having. `POST /threads` has no such side effect.
+ * **Grouping is a folder.** Every read carries an `X-Client-Id` filled in from
+ * LOCAL_CLAUDE_CLIENT_ID (default `xiangqi-solver/{deviceId}/{date}`), which is
+ * its folder inside Mother Claude's Clients' folder ("Tell clients apart by:
+ * X-Client-Id header"). A read with a device ID also sends
+ * `x-conversation-id: latest`, sending only its new image: Mother Claude goes
+ * on in that folder's latest conversation with the same settings, or starts
+ * one. Nothing is kept here, so a restart changes nothing. Two reads get a
+ * one-off conversation instead: one without a device ID (strangers are never
+ * merged), and one on an override model (a second opinion on the same image,
+ * which must not see the first read's answer or the day's earlier boards).
+ * `latest` never picks a conversation begun without it, so a one-off leaves the
+ * device's conversation alone.
+ * Needs Mother Claude 0.16.3 or later; older versions refuse `latest` with a
+ * 400, and those reads fall back to the cloud provider.
  *
- * The call is intentionally not retried. Running a turn is a model mutation, and
- * a connection failure can leave that turn running even when this process never
- * saw its response; a retry would pay for it twice. AiService owns the fallback
- * to the normal cloud provider.
+ * A folder's reads run one at a time, so a device never collides with itself
+ * (409) on its own conversation.
+ *
+ * **Never retried.** A read is a turn, and a turn is never sent twice: a
+ * connection failure can leave one running even when this process never saw
+ * its answer. The one resend here is not a retry: a 409 (the conversation is
+ * busy with a request this process did not queue) comes back before any turn
+ * starts, and the read then goes in a one-off conversation. AiService owns the
+ * fallback to the normal cloud provider.
  *
  * Mutually exclusive with {@link LocalCodexVisionProvider} — see
  * `AI_LOCAL_VISION_PROVIDER`, which selects at most one of them.
@@ -95,314 +164,182 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
   readonly name = 'local-claude';
   private readonly logger = new Logger(LocalClaudeVisionProvider.name);
 
+  /** The last read queued per folder; the next one waits for it. */
+  private readonly queues = new Map<string, Promise<void>>();
+
   constructor(
     private readonly config: ConfigService,
     private readonly errorLog: ErrorLogService,
   ) {}
 
   async extractBoardState(input: ExtractBoardStateInput): Promise<ExtractBoardStateResult> {
-    const ai = this.config.get<AppConfig['ai']>('app.ai');
-    const baseUrl = (ai?.localClaudeUrl?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, '');
-    const token = ai?.localClaudeToken?.trim() || '';
-    const model = input.modelOverride?.trim() || ai?.localClaudeModel?.trim() || '';
-    const effort = ai?.localClaudeEffort?.trim() || '';
-    const cwd = ai?.localClaudeCwd?.trim() || '';
-    const permissionMode = ai?.localClaudePermissionMode?.trim() || 'default';
-    const timeoutMs = Math.min(
-      ai?.localClaudeTimeoutMs ?? DEFAULT_TIMEOUT_MS,
-      input.timeoutMs ?? Number.POSITIVE_INFINITY,
-    );
+    const settings = this.settingsFor(input);
     const startedAt = Date.now();
-
-    const context = {
-      baseUrl,
-      model: model || 'bridge-default',
-      effort: effort || 'bridge-default',
-      permissionMode,
-      timeoutMs,
-      imageBytes: input.imageBuffer.byteLength,
-      mimeType: input.mimeType,
-      bearerTokenConfigured: Boolean(token),
-    };
-    this.logger.log(`Local Claude request started: ${JSON.stringify(context)}`);
-
-    const threadId = await this.createThread(
-      { baseUrl, token, model, effort, cwd, permissionMode, timeoutMs },
-      input,
-      startedAt,
-    );
-
-    let raw: string;
-    try {
-      raw = await this.runTurn({ baseUrl, token, threadId, timeoutMs }, input, model, startedAt);
-    } catch (err) {
-      // Never leave a conversation behind because the turn failed.
-      await this.closeThread(baseUrl, token, threadId);
-      throw err;
-    }
-
-    const closed = await this.closeThread(baseUrl, token, threadId);
-    const result = this.parseOutput(raw, input, model, baseUrl);
+    const deadline = startedAt + settings.timeoutMs;
+    // A read without a usable device ID has nobody to be grouped with: a
+    // conversation of its own (in the `anonymous` folder), never a stranger's.
+    // So does a read on an override model (the accuracy cascade's re-read): a
+    // second opinion on the same image, which the device's conversation would
+    // anchor to the first read's answer.
+    const latest = folderName(input.deviceId) !== undefined && !input.modelOverride?.trim();
+    const clientId = resolveClientId(settings.clientIdTemplate, {
+      deviceId: input.deviceId,
+      date: this.today(settings.timeZone),
+      ip: input.clientIp,
+    });
 
     this.logger.log(
-      `Local Claude request completed: ${JSON.stringify({
-        baseUrl,
-        threadId,
-        elapsedMs: Date.now() - startedAt,
-        threadClosed: closed,
+      `Local Claude request started: ${JSON.stringify({
+        baseUrl: settings.baseUrl,
+        model: settings.model || 'server-default',
+        effort: settings.effort || 'default',
+        maxTokens: settings.maxTokens,
+        timeoutMs: settings.timeoutMs,
+        imageBytes: input.imageBuffer.byteLength,
+        mimeType: input.mimeType,
+        // The template, not the filled-in folder: that names the device.
+        clientIdTemplate: settings.clientIdTemplate,
+        conversation: latest ? 'latest' : 'one-off',
+        bearerTokenConfigured: Boolean(settings.token),
       })}`,
     );
 
-    // Closing is cleanup, not correctness: the board was read successfully, so
-    // surface the leak as a warning rather than discarding a good extraction and
-    // paying for a second one.
-    return closed ? result : { ...result, warnings: [...result.warnings, CLEANUP_WARNING] };
+    if (!latest) {
+      const exchange = await this.post(settings, input, deadline, startedAt, { clientId });
+      return this.answer(exchange, settings, input, startedAt, 'one-off');
+    }
+    return this.oneAtATime(clientId, settings, input, deadline, startedAt, () =>
+      this.readLatest(clientId, settings, input, deadline, startedAt),
+    );
   }
 
-  /** `POST /threads` — one conversation, owned by this extraction alone. */
-  private async createThread(
-    options: {
-      baseUrl: string;
-      token: string;
-      model: string;
-      effort: string;
-      cwd: string;
-      permissionMode: string;
-      timeoutMs: number;
-    },
-    input: ExtractBoardStateInput,
-    startedAt: number,
-  ): Promise<string> {
-    const endpoint = `${options.baseUrl}/threads`;
-    const body = {
-      ...(options.cwd ? { cwd: options.cwd } : {}),
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.effort ? { effort: options.effort } : {}),
-      permission_mode: options.permissionMode,
-      disallowed_tools: DISALLOWED_TOOLS,
-      // Read the board, nothing else: do not load CLAUDE.md, hooks or MCP
-      // servers from the working directory into a one-shot vision turn.
-      setting_sources: [],
-      title: 'Xiangqi board extraction',
+  private settingsFor(input: ExtractBoardStateInput): ReadSettings {
+    const ai = this.config.get<AppConfig['ai']>('app.ai');
+    return {
+      baseUrl: (ai?.localClaudeUrl?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+      token: ai?.localClaudeToken?.trim() || '',
+      model: input.modelOverride?.trim() || ai?.localClaudeModel?.trim() || '',
+      effort: ai?.localClaudeEffort?.trim() || '',
+      maxTokens: ai?.localClaudeMaxTokens ?? DEFAULT_MAX_TOKENS,
+      timeoutMs: Math.min(
+        ai?.localClaudeTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+        input.timeoutMs ?? Number.POSITIVE_INFINITY,
+      ),
+      timeZone: ai?.localClaudeTimeZone?.trim() || undefined,
+      clientIdTemplate: ai?.localClaudeClientId?.trim() || DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
     };
-
-    const { payload, response } = await this.send(
-      endpoint,
-      { method: 'POST', body, token: options.token, timeoutMs: options.timeoutMs },
-      input,
-      options.model,
-      startedAt,
-    );
-
-    if (!response.ok) {
-      throw this.bridgeFailure(
-        'create the conversation',
-        response.status,
-        payload,
-        input,
-        options.model,
-        endpoint,
-        startedAt,
-      );
-    }
-
-    const threadId = (payload as ThreadCreated | undefined)?.thread_id;
-    if (typeof threadId !== 'string' || !threadId.trim()) {
-      const failure = new ServiceUnavailableException({
-        message: 'Local Claude did not return a conversation id.',
-        code: 'VISION_API_ERROR',
-      });
-      this.logFailure('local-claude', input, options.model, failure, {
-        endpoint,
-        status: response.status,
-        elapsedMs: Date.now() - startedAt,
-      });
-      throw failure;
-    }
-    return threadId;
   }
 
-  /** `POST /threads/{id}/run` — one blocking turn, returning its final text. */
-  private async runTurn(
-    options: { baseUrl: string; token: string; threadId: string; timeoutMs: number },
+  /** A read in the folder's latest conversation, or a one-off one when that is busy. */
+  private async readLatest(
+    clientId: string,
+    settings: ReadSettings,
     input: ExtractBoardStateInput,
-    model: string,
+    deadline: number,
     startedAt: number,
-  ): Promise<string> {
-    const endpoint = `${options.baseUrl}/threads/${encodeURIComponent(options.threadId)}/run`;
-    const hint = this.hintText(input.sideToMoveHint);
-    const dataUrl = `data:${input.mimeType};base64,${input.imageBuffer.toString('base64')}`;
-    const body = {
-      input: [
-        { type: 'image', url: dataUrl },
-        {
-          type: 'text',
-          text: hint ? `${BOARD_EXTRACTION_PROMPT}\n\n${hint}` : BOARD_EXTRACTION_PROMPT,
-        },
-      ],
-    };
+  ): Promise<ExtractBoardStateResult> {
+    const exchange = await this.post(settings, input, deadline, startedAt, {
+      clientId,
+      conversationId: LATEST_CONVERSATION,
+    });
+    if (exchange.status !== 409) {
+      return this.answer(exchange, settings, input, startedAt, 'latest');
+    }
 
-    const { payload, response } = await this.send(
-      endpoint,
-      { method: 'POST', body, token: options.token, timeoutMs: options.timeoutMs },
-      input,
-      model,
-      startedAt,
+    // Busy with a request this process did not queue: one it gave up on that
+    // is still running, or another backend process's. Read this board in a
+    // conversation of its own rather than wait.
+    this.logger.warn(
+      "Local Claude: the folder's latest conversation is busy (HTTP 409); reading this " +
+        'board in a one-off conversation.',
     );
-
-    if (!response.ok) {
-      throw this.bridgeFailure(
-        'run the turn',
-        response.status,
-        payload,
-        input,
-        model,
-        endpoint,
-        startedAt,
-      );
-    }
-
-    const run = payload !== null && typeof payload === 'object' ? (payload as TurnRun) : undefined;
-    if (run?.status !== 'completed') {
-      const failure = new ServiceUnavailableException({
-        message: 'Local Claude did not return a completed turn.',
-        code: 'VISION_API_ERROR',
-      });
-      this.logFailure('local-claude', input, model, failure, {
-        endpoint,
-        status: response.status,
-        turnStatus: run?.status,
-        elapsedMs: Date.now() - startedAt,
-      });
-      throw failure;
-    }
-
-    // A turn can finish "completed" while the runtime itself reports trouble —
-    // an unusable account is delivered as ordinary turn output, not as an HTTP
-    // error. Treat that as a failure rather than feeding a prose apology to the
-    // board parser.
-    if (run.result?.is_error === true) {
-      const detail =
-        typeof run.result.result === 'string' ? run.result.result.slice(0, 500) : undefined;
-      const failure = new ServiceUnavailableException({
-        message: `Local Claude reported a failed turn${detail ? `: ${detail}` : '.'}`,
-        code: 'VISION_API_ERROR',
-        ...(detail ? { details: detail } : {}),
-      });
-      this.logFailure('local-claude', input, model, failure, {
-        endpoint,
-        status: response.status,
-        turnSubtype: run.result.subtype,
-        elapsedMs: Date.now() - startedAt,
-      });
-      throw failure;
-    }
-
-    // Checked BEFORE emptiness, not inside it. A model that runs out of output
-    // budget mid-JSON returns a non-empty but unparseable answer, which would
-    // otherwise surface as "the screenshot may not clearly show a board" — a
-    // diagnosis that sends the user to retake a perfectly good screenshot.
-    if (run.result?.stop_reason === 'max_tokens') {
-      const failure = new ServiceUnavailableException({
-        message:
-          'Local Claude hit its output limit before finishing the board. Raise the limit on ' +
-          'the bridge, or use a model with more output budget.',
-        code: 'VISION_OUTPUT_TRUNCATED',
-      });
-      this.logFailure('local-claude', input, model, failure, {
-        endpoint,
-        status: response.status,
-        stopReason: 'max_tokens',
-        elapsedMs: Date.now() - startedAt,
-      });
-      throw failure;
-    }
-
-    const text = run.result?.result;
-    if (typeof text !== 'string' || !text.trim()) {
-      const failure = new ServiceUnavailableException({
-        message: 'Local Claude returned an empty response.',
-        code: 'VISION_EMPTY_RESPONSE',
-      });
-      this.logFailure('local-claude', input, model, failure, {
-        endpoint,
-        status: response.status,
-        elapsedMs: Date.now() - startedAt,
-      });
-      throw failure;
-    }
-    return text;
+    const oneOff = await this.post(settings, input, deadline, startedAt, { clientId });
+    return this.answer(oneOff, settings, input, startedAt, 'one-off-busy');
   }
 
   /**
-   * `DELETE /threads/{id}` — best effort, and deliberately so.
-   *
-   * Returns whether closure was confirmed. A failure here is reported as a
-   * warning on an otherwise good extraction: the conversation lingers on the
-   * bridge until it is restarted, which is untidy but not wrong, and is not
-   * worth discarding a board the user is waiting for.
+   * Runs `read` after the reads queued before it under `key` (a folder), so a
+   * device never collides with itself (409) on its own conversation. The wait
+   * counts against the read's deadline: a read stuck behind a slow one gives
+   * up in time for the cloud fallback to answer.
    */
-  private async closeThread(baseUrl: string, token: string, threadId: string): Promise<boolean> {
-    const endpoint = `${baseUrl}/threads/${encodeURIComponent(threadId)}`;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), CLEANUP_TIMEOUT_MS);
-    timeout.unref?.();
+  private async oneAtATime<T>(
+    key: string,
+    settings: ReadSettings,
+    input: ExtractBoardStateInput,
+    deadline: number,
+    startedAt: number,
+    read: () => Promise<T>,
+  ): Promise<T> {
+    const before = this.queues.get(key) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = before.then(() => mine);
+    this.queues.set(key, tail);
     try {
-      const response = await fetch(endpoint, {
-        method: 'DELETE',
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        signal: controller.signal,
-      });
-      if (response.ok) return true;
-      this.logger.warn(
-        `Local Claude cleanup warning: ${JSON.stringify({
-          endpoint,
-          status: response.status,
-          threadId,
-        })}`,
-      );
-      return false;
-    } catch (err) {
-      this.logger.warn(
-        `Local Claude cleanup warning: ${JSON.stringify({
-          endpoint,
-          threadId,
-          error: describeFetchError(err),
-        })}`,
-      );
-      return false;
+      await this.waitForTurn(before, settings, input, deadline, startedAt);
+      return await read();
     } finally {
-      clearTimeout(timeout);
+      release();
+      if (this.queues.get(key) === tail) this.queues.delete(key);
+    }
+  }
+
+  private async waitForTurn(
+    before: Promise<void>,
+    settings: ReadSettings,
+    input: ExtractBoardStateInput,
+    deadline: number,
+    startedAt: number,
+  ): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<'expired'>((resolve) => {
+      timer = setTimeout(() => resolve('expired'), Math.max(0, deadline - Date.now()));
+      timer.unref?.();
+    });
+    try {
+      const outcome = await Promise.race([before.then(() => 'ready' as const), expired]);
+      if (outcome === 'expired') {
+        throw this.timeoutFailure(settings, input, startedAt, {
+          queued: true,
+          reason: 'the previous read in this conversation was still running',
+        });
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   /**
-   * One request to the bridge, returning the parsed body alongside the response.
+   * `POST /v1/messages` with one user message: the image and the per-read text.
    *
    * The deadline stays armed until the body has been read, not merely until the
-   * headers arrive — a bridge that accepts the request and then stalls mid-turn
+   * headers arrive — a server that accepts the request and then stalls mid-turn
    * would otherwise hang here forever.
    */
-  private async send(
-    endpoint: string,
-    options: { method: string; body: unknown; token: string; timeoutMs: number },
+  private async post(
+    settings: ReadSettings,
     input: ExtractBoardStateInput,
-    model: string,
+    deadline: number,
     startedAt: number,
-  ): Promise<{ payload: unknown; response: Response }> {
+    target: Target,
+  ): Promise<Exchange> {
+    const endpoint = `${settings.baseUrl}/v1/messages`;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) throw this.timeoutFailure(settings, input, startedAt, { endpoint });
+
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
+    const timeout = setTimeout(() => controller.abort(), remainingMs);
     timeout.unref?.();
 
     let response: Response;
     try {
       response = await fetch(endpoint, {
-        method: options.method,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
-        },
-        body: JSON.stringify(options.body),
+        method: 'POST',
+        headers: this.headersFor(settings, target),
+        body: JSON.stringify(this.bodyFor(settings, input)),
         signal: controller.signal,
       });
     } catch (err) {
@@ -410,13 +347,13 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
       const timedOut = err instanceof Error && err.name === 'AbortError';
       const failure = new ServiceUnavailableException({
         message: timedOut
-          ? `Local Claude timed out after ${options.timeoutMs}ms.`
+          ? `Local Claude timed out after ${settings.timeoutMs}ms.`
           : `Local Claude request error: ${err instanceof Error ? err.message : String(err)}`,
         code: timedOut ? 'VISION_TIMEOUT' : 'VISION_API_ERROR',
       });
-      this.logFailure('local-claude', input, model, err, {
+      this.logFailure('local-claude', input, settings.model, err, {
         endpoint,
-        timeoutMs: options.timeoutMs,
+        timeoutMs: settings.timeoutMs,
         elapsedMs: Date.now() - startedAt,
         timedOut,
         networkError: describeFetchError(err),
@@ -424,26 +361,35 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
       throw failure;
     }
 
+    let text: string | undefined;
     try {
-      // A 204 (or any empty body) is not an error here; the caller decides.
-      const text = await response.text();
-      return { payload: text.trim() ? (JSON.parse(text) as unknown) : undefined, response };
+      text = await response.text();
+      return {
+        status: response.status,
+        ok: response.ok,
+        // An empty body is not an error here; the caller decides.
+        payload: text.trim() ? (JSON.parse(text) as unknown) : undefined,
+        conversationId: this.conversationIdOf(response),
+        requestId: response.headers.get('request-id') ?? undefined,
+      };
     } catch (err) {
       const timedOut =
         controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
       const failure = new ServiceUnavailableException({
         message: timedOut
-          ? `Local Claude timed out after ${options.timeoutMs}ms.`
+          ? `Local Claude timed out after ${settings.timeoutMs}ms.`
           : `Local Claude returned an unreadable body (HTTP ${response.status}).`,
         code: timedOut ? 'VISION_TIMEOUT' : 'VISION_API_ERROR',
       });
-      this.logFailure('local-claude', input, model, err, {
+      this.logFailure('local-claude', input, settings.model, err, {
         endpoint,
-        timeoutMs: options.timeoutMs,
+        timeoutMs: settings.timeoutMs,
         elapsedMs: Date.now() - startedAt,
         timedOut,
         status: response.status,
         responseError: describeFetchError(err),
+        // A tunnel's own error page (an offline ngrok endpoint, say) says why.
+        ...(text ? { bodySnippet: text.replace(/\s+/g, ' ').trim().slice(0, 300) } : {}),
       });
       throw failure;
     } finally {
@@ -451,53 +397,210 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     }
   }
 
-  /**
-   * Turn the bridge's `{"error":{code,message}}` envelope into a typed failure.
-   *
-   * The distinction that matters to whoever reads the log: "the bridge is not
-   * set up" (nobody started it, Claude is signed out) is an operator problem,
-   * while a transport or model failure is not. Both fall back to the cloud
-   * provider, but only one of them is worth acting on.
-   */
-  private bridgeFailure(
-    action: string,
-    status: number,
-    payload: unknown,
+  private headersFor(settings: ReadSettings, target: Target): Record<string, string> {
+    return {
+      'content-type': 'application/json',
+      'anthropic-version': ANTHROPIC_VERSION,
+      [CLIENT_HEADER]: target.clientId,
+      ...(target.conversationId ? { [CONVERSATION_HEADER]: target.conversationId } : {}),
+      ...(settings.token ? { Authorization: `Bearer ${settings.token}` } : {}),
+    };
+  }
+
+  private bodyFor(settings: ReadSettings, input: ExtractBoardStateInput): Record<string, unknown> {
+    const hint = this.hintText(input.sideToMoveHint);
+    return {
+      // Left out when blank: the server's default model applies.
+      ...(settings.model ? { model: settings.model } : {}),
+      max_tokens: settings.maxTokens,
+      system: LOCAL_CLAUDE_SYSTEM_PROMPT,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: input.mimeType,
+                data: input.imageBuffer.toString('base64'),
+              },
+            },
+            { type: 'text', text: hint ? `${READ_THIS_IMAGE}\n\n${hint}` : READ_THIS_IMAGE },
+          ],
+        },
+      ],
+      ...(settings.effort ? { output_config: { effort: settings.effort } } : {}),
+    };
+  }
+
+  /** The conversation the answer says it went on in (for the log only). */
+  private conversationIdOf(response: Response): string | undefined {
+    return response.headers.get(CONVERSATION_HEADER)?.trim().slice(0, 100) || undefined;
+  }
+
+  /** Judges an answer: a board, or a typed failure. */
+  private answer(
+    exchange: Exchange,
+    settings: ReadSettings,
     input: ExtractBoardStateInput,
-    model: string,
-    endpoint: string,
+    startedAt: number,
+    use: ConversationUse,
+  ): ExtractBoardStateResult {
+    if (!exchange.ok) throw this.apiFailure(exchange, settings, input, startedAt);
+
+    const endpoint = `${settings.baseUrl}/v1/messages`;
+    const diagnostics = {
+      endpoint,
+      status: exchange.status,
+      ...(exchange.conversationId ? { conversationId: exchange.conversationId } : {}),
+      ...(exchange.requestId ? { requestId: exchange.requestId } : {}),
+    };
+    const message = isRecord(exchange.payload) ? (exchange.payload as ClaudeMessage) : undefined;
+    if (!message || !Array.isArray(message.content)) {
+      throw this.failure(
+        'Local Claude did not answer with a message.',
+        'VISION_API_ERROR',
+        settings,
+        input,
+        startedAt,
+        diagnostics,
+      );
+    }
+
+    // Checked BEFORE the text, not inside it. A model that runs out of output
+    // budget mid-JSON returns a non-empty but unparseable answer, which would
+    // otherwise surface as "the screenshot may not clearly show a board" — a
+    // diagnosis that sends the user to retake a perfectly good screenshot.
+    if (message.stop_reason === 'max_tokens') {
+      throw this.failure(
+        'Local Claude hit its output limit before finishing the board. Raise ' +
+          'LOCAL_CLAUDE_MAX_TOKENS, or lower LOCAL_CLAUDE_EFFORT.',
+        'VISION_OUTPUT_TRUNCATED',
+        settings,
+        input,
+        startedAt,
+        { ...diagnostics, stopReason: 'max_tokens' },
+      );
+    }
+    if (message.stop_reason === 'refusal') {
+      throw this.failure(
+        'Local Claude declined to read the board.',
+        'VISION_API_ERROR',
+        settings,
+        input,
+        startedAt,
+        { ...diagnostics, stopReason: 'refusal' },
+      );
+    }
+
+    // Thinking and any other blocks are left out: the board is in the text.
+    const text = message.content
+      .filter((block): block is { type: 'text'; text: string } => {
+        return isRecord(block) && block.type === 'text' && typeof block.text === 'string';
+      })
+      .map((block) => block.text)
+      .join('');
+    if (!text.trim()) {
+      throw this.failure(
+        'Local Claude returned an empty response.',
+        'VISION_EMPTY_RESPONSE',
+        settings,
+        input,
+        startedAt,
+        diagnostics,
+      );
+    }
+
+    const result = this.parseOutput(text, input, settings.model, settings.baseUrl);
+    this.logger.log(
+      `Local Claude request completed: ${JSON.stringify({
+        baseUrl: settings.baseUrl,
+        conversation: use,
+        ...(exchange.conversationId ? { conversationId: exchange.conversationId } : {}),
+        elapsedMs: Date.now() - startedAt,
+      })}`,
+    );
+    return result;
+  }
+
+  /**
+   * The Claude API's error envelope as a typed failure.
+   *
+   * The distinction that matters to whoever reads the log: Mother Claude not
+   * set up for the request (not started, Claude signed out, a missing or wrong
+   * key) is an operator problem, while a model or transport failure is not.
+   * Both fall back to the cloud provider, but only one of them is worth acting on.
+   */
+  private apiFailure(
+    exchange: Exchange,
+    settings: ReadSettings,
+    input: ExtractBoardStateInput,
     startedAt: number,
   ): ServiceUnavailableException {
-    const envelope =
-      payload !== null && typeof payload === 'object'
-        ? (payload as BridgeErrorEnvelope).error
-        : undefined;
-    const bridgeCode = typeof envelope?.code === 'string' ? envelope.code : 'unknown_bridge_error';
-    const bridgeMessage =
-      typeof envelope?.message === 'string' ? envelope.message : 'No error detail.';
+    const envelope = isRecord(exchange.payload)
+      ? (exchange.payload as ClaudeApiErrorEnvelope).error
+      : undefined;
+    const errorType = typeof envelope?.type === 'string' ? envelope.type : undefined;
+    const errorCode = typeof envelope?.code === 'string' ? envelope.code : undefined;
+    const reason = errorCode ?? errorType ?? 'unknown_error';
+    const detail = typeof envelope?.message === 'string' ? envelope.message : 'No error detail.';
 
     const unavailable =
-      bridgeCode === 'bridge_not_started' ||
-      bridgeCode === 'claude_login_required' ||
-      bridgeCode === 'runtime_unavailable' ||
-      bridgeCode === 'messages_api_unconfigured';
+      (errorCode !== undefined && UNAVAILABLE_CODES.has(errorCode)) ||
+      (errorType !== undefined && UNAVAILABLE_TYPES.has(errorType));
+    const timedOut = errorCode === 'timeout' || errorType === 'timeout_error';
     const code = unavailable
       ? 'VISION_UNAVAILABLE'
-      : bridgeCode === 'timeout'
+      : timedOut
         ? 'VISION_TIMEOUT'
         : 'VISION_API_ERROR';
 
     const failure = new ServiceUnavailableException({
-      message: `Local Claude could not ${action} (HTTP ${status}, ${bridgeCode}): ${bridgeMessage}`,
+      message: `Local Claude could not read the board (HTTP ${exchange.status}, ${reason}): ${detail}`,
       code,
-      details: bridgeMessage.slice(0, 500),
+      details: detail.slice(0, 500),
     });
-    this.logFailure('local-claude', input, model, failure, {
-      endpoint,
-      status,
-      bridgeCode,
-      bridgeMessage,
-      ...(typeof envelope?.field === 'string' ? { bridgeField: envelope.field } : {}),
+    this.logFailure('local-claude', input, settings.model, failure, {
+      endpoint: `${settings.baseUrl}/v1/messages`,
+      status: exchange.status,
+      ...(errorType ? { errorType } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      errorMessage: detail,
+      ...(exchange.requestId ? { requestId: exchange.requestId } : {}),
+      elapsedMs: Date.now() - startedAt,
+    });
+    return failure;
+  }
+
+  private timeoutFailure(
+    settings: ReadSettings,
+    input: ExtractBoardStateInput,
+    startedAt: number,
+    diagnostics: Record<string, unknown>,
+  ): ServiceUnavailableException {
+    return this.failure(
+      `Local Claude timed out after ${settings.timeoutMs}ms.`,
+      'VISION_TIMEOUT',
+      settings,
+      input,
+      startedAt,
+      { timeoutMs: settings.timeoutMs, timedOut: true, ...diagnostics },
+    );
+  }
+
+  /** A logged failure of the answer itself (as opposed to the transport). */
+  private failure(
+    message: string,
+    code: string,
+    settings: ReadSettings,
+    input: ExtractBoardStateInput,
+    startedAt: number,
+    diagnostics: Record<string, unknown>,
+  ): ServiceUnavailableException {
+    const failure = new ServiceUnavailableException({ message, code });
+    this.logFailure('local-claude', input, settings.model, failure, {
+      ...diagnostics,
       elapsedMs: Date.now() - startedAt,
     });
     return failure;
@@ -527,13 +630,29 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     }
   }
 
+  /** Today's date (`{date}`), `YYYY-MM-DD`, in `timeZone` (this process's own when unset). */
+  private today(timeZone?: string): string {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const part = (type: Intl.DateTimeFormatPartTypes): string =>
+      parts.find((p) => p.type === type)?.value ?? '';
+    return `${part('year')}-${part('month')}-${part('day')}`;
+  }
+
   private hintText(hint?: ExtractBoardStateInput['sideToMoveHint']): string {
     return hint && hint !== 'unknown'
       ? `HINT: The user indicated it is ${hint}'s turn to move.`
       : '';
   }
 
-  /** Log bounded diagnostics without the bearer token or raw image bytes. */
+  /**
+   * Log bounded diagnostics without the bearer token, the image bytes, the
+   * device or the user's address (nor the folder, which names them).
+   */
   private logFailure(
     category: 'local-claude' | 'vision-invalid',
     input: ExtractBoardStateInput,
@@ -544,7 +663,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     const fields: ErrorLogFields = {
       message: err instanceof Error ? err.message : String(err),
       provider: this.name,
-      model: model || 'bridge-default',
+      model: model || 'server-default',
       imageBytes: input.imageBuffer.byteLength,
       mimeType: input.mimeType,
       sideToMoveHint: input.sideToMoveHint,

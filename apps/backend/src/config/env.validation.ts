@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  clientIdTemplateProblem,
+  DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
+} from '../modules/ai/providers/local-claude-client-id';
 
 /**
  * Zod schema that validates AND defaults the process environment.
@@ -15,6 +19,16 @@ const intFromEnv = (def: number, min: number, max: number) =>
 /** Coerce a string env value into a bounded float with a default. */
 const floatFromEnv = (def: number, min: number, max: number) =>
   z.coerce.number().min(min).max(max).default(def);
+
+/** Whether `zone` is a time zone this runtime knows (an IANA name). */
+const isTimeZone = (zone: string): boolean => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 /** Coerce a string env flag ("true"/"1") into a boolean with a default. */
 const boolFromEnv = (def: boolean) =>
@@ -73,20 +87,44 @@ export const envSchema = z.object({
   // than a pair of flags that could contradict each other. `none` keeps every
   // device on AI_PROVIDER while leaving the bridge settings in place.
   AI_LOCAL_VISION_PROVIDER: z.enum(['codex', 'claude', 'none']).default('codex'),
-  // Device-gated Mother Claude HTTP bridge. Model/effort are optional: blank
-  // values inherit the bridge's own defaults, which are chosen on its API
-  // screen. The default URL is the bridge's loopback port — a backend running
-  // anywhere other than the operator's machine needs a tunnel URL here.
+  // Device-gated Local Claude: Mother Claude's Claude API (POST /v1/messages on
+  // its HTTP API server). A blank model uses the server's default model; a
+  // blank effort leaves output_config out. The default URL is the server's
+  // loopback port — a backend running anywhere other than the operator's
+  // machine needs a tunnel URL here.
   LOCAL_CLAUDE_URL: z.string().url().default('http://127.0.0.1:5612'),
   LOCAL_CLAUDE_TOKEN: z.string().default(''),
   LOCAL_CLAUDE_MODEL: z.string().default(''),
   LOCAL_CLAUDE_EFFORT: z.enum(['', 'low', 'medium', 'high', 'xhigh', 'max']).default(''),
-  // Blank runs in the bridge's own default directory. A board read touches no
-  // files, so this only decides where the conversation is rooted.
-  LOCAL_CLAUDE_CWD: z.string().default(''),
-  LOCAL_CLAUDE_PERMISSION_MODE: z
-    .enum(['default', 'plan', 'acceptEdits', 'dontAsk', 'auto'])
-    .default('default'),
+  // The answer is ~300 tokens, but thinking counts against max_tokens too, and
+  // at high effort it can run to thousands. Too low surfaces as
+  // VISION_OUTPUT_TRUNCATED (and falls back to the cloud provider).
+  LOCAL_CLAUDE_MAX_TOKENS: intFromEnv(16_384, 1_024, 128_000),
+  // How reads are grouped: the X-Client-Id template, which Mother Claude (with
+  // "Tell clients apart by: X-Client-Id header") takes as the read's folder
+  // inside its Clients' folder. {deviceId} (`anonymous` without one), {date}
+  // (YYYY-MM-DD in LOCAL_CLAUDE_TIME_ZONE) and {ip} (the end user's address);
+  // up to 6 folders. A read goes on in its folder's latest conversation
+  // (x-conversation-id: latest); one without a device ID is a one-off. Blank =
+  // xiangqi-solver/{deviceId}/{date}: one conversation per device per day.
+  LOCAL_CLAUDE_CLIENT_ID: z
+    .string()
+    .default(DEFAULT_LOCAL_CLAUDE_CLIENT_ID)
+    .transform((template) => template.trim() || DEFAULT_LOCAL_CLAUDE_CLIENT_ID)
+    .superRefine((template, ctx) => {
+      const problem = clientIdTemplateProblem(template);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    }),
+  // The calendar of {date} in LOCAL_CLAUDE_CLIENT_ID. Blank = this process's
+  // own time zone. Set it to the time zone of the computer running Mother
+  // Claude when the backend runs elsewhere, so a day's folder starts at that
+  // computer's midnight.
+  LOCAL_CLAUDE_TIME_ZONE: z
+    .string()
+    .default('')
+    .refine((zone) => zone === '' || isTimeZone(zone), {
+      message: 'must be an IANA time zone such as Asia/Ho_Chi_Minh, or empty',
+    }),
   // Far shorter than the Codex deadline on purpose: a vision turn should take
   // seconds, and failing fast is what lets the cloud fallback answer while the
   // user is still waiting.

@@ -4,6 +4,7 @@ import {
   Controller,
   Headers,
   HttpException,
+  Ip,
   Post,
   Res,
   UploadedFile,
@@ -78,6 +79,7 @@ export class AnalysisController {
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: AnalyzeScreenshotDto,
     @Headers('x-device-id') deviceId?: string,
+    @Ip() clientIp?: string,
   ): Promise<AnalysisResult> {
     const upload = this.validateUpload(file);
 
@@ -87,6 +89,7 @@ export class AnalysisController {
       // mislabeled-but-valid image is sent to the vision API correctly.
       mimeType: upload.mimeType,
       deviceId: this.normalizeDeviceId(deviceId),
+      clientIp,
       localBudgetMs: SYNC_LOCAL_VISION_BUDGET_MS,
       provider: dto.provider,
       sideToMove: dto.sideToMove,
@@ -131,6 +134,7 @@ export class AnalysisController {
     @Body() dto: AnalyzeScreenshotDto,
     @Res() res: Response,
     @Headers('x-device-id') deviceId?: string,
+    @Ip() clientIp?: string,
   ): Promise<void> {
     // Validate BEFORE any byte is written: these errors still get the normal
     // envelope + HTTP status via the global exception filter.
@@ -154,6 +158,7 @@ export class AnalysisController {
         imageBuffer: upload.buffer,
         mimeType: upload.mimeType,
         deviceId: this.normalizeDeviceId(deviceId),
+        clientIp,
         provider: dto.provider,
         sideToMove: dto.sideToMove,
         engineProvider: dto.engineProvider,
@@ -212,12 +217,14 @@ export class AnalysisController {
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: ExtractScreenshotDto,
     @Headers('x-device-id') deviceId?: string,
+    @Ip() clientIp?: string,
   ): Promise<ExtractionResult> {
     const upload = this.validateUpload(file);
     return this.analysisService.extractBoard({
       imageBuffer: upload.buffer,
       mimeType: upload.mimeType,
       deviceId: this.normalizeDeviceId(deviceId),
+      clientIp,
       localBudgetMs: SYNC_LOCAL_VISION_BUDGET_MS,
       provider: dto.provider,
       sideToMove: dto.sideToMove,

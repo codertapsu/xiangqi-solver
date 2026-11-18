@@ -76,12 +76,13 @@ Every variable has a safe mock default (see `.env.example`).
 | `LOCAL_CODEX_REASONING_EFFORT`     | _(empty)_                      | Reasoning override; empty inherits the bridge default                       |
 | `LOCAL_CODEX_TIMEOUT_MS`           | `620000`                       | Local Codex request deadline                                                |
 | `AI_LOCAL_VISION_PROVIDER`         | `codex`                        | Which local bridge allowlisted devices use: `codex` \| `claude` \| `none`    |
-| `LOCAL_CLAUDE_URL`                 | `http://127.0.0.1:5612`        | Mother Claude HTTP bridge base URL for allowlisted devices                  |
-| `LOCAL_CLAUDE_TOKEN`               | _(empty)_                      | Mother Claude token (Bearer); required while a tunnel points at the bridge  |
-| `LOCAL_CLAUDE_MODEL`               | _(empty)_                      | Model override; empty inherits the bridge default                           |
-| `LOCAL_CLAUDE_EFFORT`              | _(empty)_                      | Effort override; empty inherits the bridge default                          |
-| `LOCAL_CLAUDE_CWD`                 | _(empty)_                      | Conversation working directory; empty uses the bridge default               |
-| `LOCAL_CLAUDE_PERMISSION_MODE`     | `default`                      | Bridge permission mode for the one-shot vision conversation                 |
+| `LOCAL_CLAUDE_URL`                 | `http://127.0.0.1:5612`        | Mother Claude HTTP API server; its Claude API (`/v1/messages`) serves allowlisted devices |
+| `LOCAL_CLAUDE_TOKEN`               | _(empty)_                      | Bearer token: the server's key (or a Mother Claude token); needed through a tunnel |
+| `LOCAL_CLAUDE_MODEL`               | _(empty)_                      | Model or alias (`opus`, `sonnet`, `haiku`); empty uses the server's default model |
+| `LOCAL_CLAUDE_EFFORT`              | _(empty)_                      | `output_config.effort`; empty leaves it out                                 |
+| `LOCAL_CLAUDE_MAX_TOKENS`          | `16384`                        | `max_tokens` of each read (thinking counts too)                             |
+| `LOCAL_CLAUDE_CLIENT_ID`           | `xiangqi-solver/{deviceId}/{date}` | `X-Client-Id` template: each read's folder in Mother Claude, so its conversation (see below) |
+| `LOCAL_CLAUDE_TIME_ZONE`           | _(empty)_                      | IANA zone of `{date}`; empty = the backend's own                            |
 | `LOCAL_CLAUDE_TIMEOUT_MS`          | `180000`                       | Local Claude request deadline (non-streaming requests cap it at 40 s)       |
 | `VISION_PREPROCESS`                | `true`                         | sharp preprocessing (EXIF rotate + downscale + JPEG) before the vision call |
 | `VISION_IMAGE_SHORT_SIDE`          | `768`                          | Downscale budget: shortest side (px)                                        |
@@ -141,7 +142,7 @@ one** of them:
 | Value    | Provider                    | Talks to                                     |
 | -------- | --------------------------- | -------------------------------------------- |
 | `codex`  | `LocalCodexVisionProvider`  | Codex HTTP bridge (`LOCAL_CODEX_URL`)        |
-| `claude` | `LocalClaudeVisionProvider` | Mother Claude HTTP bridge (`LOCAL_CLAUDE_URL`) |
+| `claude` | `LocalClaudeVisionProvider` | Mother Claude's Claude API (`LOCAL_CLAUDE_URL`) |
 | `none`   | —                           | Nothing; every device uses `AI_PROVIDER`     |
 
 This is one setting rather than two enable flags on purpose. Both bridges drive
@@ -157,32 +158,95 @@ fallback behaviour and the response envelope are identical either way; only
 
 #### Local Claude specifics
 
-`LocalClaudeVisionProvider` gives each extraction its own conversation: it
-creates one (`POST /threads`), runs a single turn carrying the prompt and the
-image (`POST /threads/{id}/run`), then closes it (`DELETE /threads/{id}`). The
-bridge also offers a one-call `POST /chat`, which is deliberately **not** used —
-that endpoint re-points the bridge's *current* conversation, so a background
-vision read would silently hijack whichever conversation the operator was having.
+`LocalClaudeVisionProvider` calls Mother Claude's **Claude API**:
+`POST {LOCAL_CLAUDE_URL}/v1/messages`, with the same requests and answers as
+`api.anthropic.com`. Claude Code answers in a bare session: the request's own
+system prompt (the board-extraction prompt), no Claude Code tools, and no
+`CLAUDE.md`, settings, hooks or MCP servers.
 
-The conversation is created with `setting_sources: []` and a disallowed-tool
-list: a board read needs nothing from the filesystem or the network, and denying
-those tools means a stray tool call cannot park the turn on an approval prompt
-nobody is watching for. `LOCAL_CLAUDE_TIMEOUT_MS` is the backstop and defaults
-to three minutes — far shorter than the Codex deadline, because a vision turn
-should take seconds and failing fast is what lets the cloud fallback answer
+Set Mother Claude up on its **HTTP API** page:
+
+| Setting                | Value                                                        |
+| ---------------------- | ------------------------------------------------------------ |
+| Version                | **0.16.3 or later** (nested client folders and `latest`)     |
+| Tell clients apart by  | **X-Client-Id header**                                       |
+| Clients' folder        | `/Users/marcus/development/mother-claude-api`                |
+| Then                   | start the server (optionally **Start when Mother Claude opens**) |
+
+**Grouping is `LOCAL_CLAUDE_CLIENT_ID`.** Every read sends `X-Client-Id`, filled
+in from this template, and Mother Claude takes it as the read's folder inside the
+Clients' folder. The default, `xiangqi-solver/{deviceId}/{date}`, files a read
+under `/Users/marcus/development/mother-claude-api/xiangqi-solver/<deviceId>/<YYYY-MM-DD>`.
+
+| Placeholder  | Becomes                                                                   |
+| ------------ | ------------------------------------------------------------------------- |
+| `{deviceId}` | The request's `x-device-id` as one folder name; `anonymous` without one   |
+| `{date}`     | The date, `YYYY-MM-DD`, in `LOCAL_CLAUDE_TIME_ZONE` (empty: the backend's own) |
+| `{ip}`       | The end user's address (`req.ip`: set `TRUST_PROXY` behind a proxy); `unknown` without one |
+
+A value becomes a folder name the way Mother Claude names folders: lower case,
+with anything but letters, digits, `.`, `-` and `_` turned into `-`, so the `/`
+in a base64 device ID never adds a folder. Around the placeholders, a template
+may use letters, digits, `.`, `-`, `_` and `/`, up to 6 folders deep; any other
+template stops the backend at boot.
+
+A read with a device ID also sends `x-conversation-id: latest`, with only its
+new image: Mother Claude goes on in the folder's latest conversation with the
+same settings (system prompt, output format, effort and `max_tokens`; not the
+model), or starts one. With the default template that is one conversation per
+device per day, and the HTTP API page lists each device's day as a client.
+Nothing is kept in the backend, so a restart changes nothing.
+
+- A folder's reads run one at a time, so a device never collides with itself on
+  its own conversation. A read waiting behind a slow one gives up at its own
+  deadline, in time for the cloud fallback.
+- A conversation still answering a request this backend did not queue (one it
+  gave up on, or another backend process's) answers `409`; one that is only
+  finishing its last turn is waited for up to 10 s first. That read is sent
+  once more without `x-conversation-id`: a one-off conversation in the same
+  folder.
+- A read without a device ID goes to `…/anonymous/…` without
+  `x-conversation-id`, so it is a conversation of its own: strangers are never
+  merged. In practice every local read has one, since only allowlisted devices
+  get here.
+- A read on an override model is a one-off conversation too: it is a second
+  opinion on the same image (the accuracy cascade's re-read), which must not see
+  the first read's answer. The cascade does not run on local bridges today.
+- `latest` only goes on in a conversation that `latest` began or went on in, so
+  none of these one-offs ever takes the place of a device's day conversation.
+- The fixed prompt is the system prompt and stays byte-identical, since a
+  conversation only goes on under the same one. Each read's message carries the
+  image, an instruction to read only that image (earlier boards are history),
+  and the side hint.
+
+Older versions of Mother Claude take the whole path as one folder name and
+refuse `latest` with a `400`, so every local read falls back to `AI_PROVIDER`.
+
+**Never retried.** A read is a turn, and a turn is never sent twice: a
+connection failure can leave one running even when the backend never saw its
+answer. The `409` resend above is not a retry, since a `409` comes back before
+any turn starts.
+
+**Errors.** Mother Claude answers in the Claude API's error envelope, with its
+own `error.code`. Not started (`bridge_not_started`), Claude signed out
+(`claude_login_required`), the runtime down (`runtime_unavailable`) or a missing
+or wrong key (`api_key_required`, `invalid_api_key`,
+`tunneled_request_requires_token`) are reported as `VISION_UNAVAILABLE`, an
+operator problem, rather than as a model failure. An answer cut short
+(`stop_reason: "max_tokens"`) is `VISION_OUTPUT_TRUNCATED` (raise
+`LOCAL_CLAUDE_MAX_TOKENS`), and a refusal is `VISION_API_ERROR`. Every failure
+falls back to `AI_PROVIDER`. `LOCAL_CLAUDE_TIMEOUT_MS` is the backstop and
+defaults to three minutes, far shorter than the Codex deadline, because a vision
+turn should take seconds and failing fast is what lets the cloud fallback answer
 while the user is still waiting.
 
-If closing the conversation fails, the board is still returned, with a warning:
-a lingering conversation on the bridge is untidy, not wrong, and is not worth
-discarding an answer the user is waiting for.
-
-The bridge must be **started** before it will serve requests — it does not
-listen when the Mother Claude app merely opens. A request to a stopped bridge
-comes back as `bridge_not_started`, and a signed-out Claude as
-`claude_login_required`; both are reported as `VISION_UNAVAILABLE` (an operator
-problem) rather than as a model failure, and both fall back to `AI_PROVIDER`.
-`LOCAL_CLAUDE_URL` defaults to the bridge's loopback port, so a backend running
-anywhere other than the operator's own machine needs a tunnel URL here.
+**Access.** From the computer running Mother Claude, the loopback port needs
+nothing unless the server was started with a key. Through a tunnel such as
+ngrok, a server whose Access is **This computer** answers only requests that
+carry its key (`401 tunneled_request_requires_token` otherwise): give the server
+a key and put it in `LOCAL_CLAUDE_TOKEN`, which is sent as
+`Authorization: Bearer`. `LOCAL_CLAUDE_URL` defaults to the loopback port, so a
+backend running anywhere else needs the tunnel's URL here.
 
 The allowlist is a JSON object whose keys are exact device IDs; values are
 ignored and may be notes. Keys starting with `_` are comments:
@@ -207,14 +271,17 @@ before testing an image:
 
 ```bash
 curl -v "$LOCAL_CODEX_URL/health"
-curl -v "$LOCAL_CLAUDE_URL/health"   # also reports whether the bridge is started
+# Lists the models the Claude API offers. With a key, also send
+# -H "Authorization: Bearer $LOCAL_CLAUDE_TOKEN".
+curl -sS "$LOCAL_CLAUDE_URL/v1/models" -H 'anthropic-version: 2023-06-01'
 ```
 
 Each local-bridge attempt writes safe request metadata to the Nest console. A
 failure includes the endpoint, elapsed time, HTTP status or bridge error, and
 the nested Node/Undici cause (for example `ENOTFOUND`, `ECONNREFUSED`, a TLS
-error, or `UND_ERR_CONNECT_TIMEOUT`). Bearer tokens and image data are never
-included. The same structured failure is appended to
+error, or `UND_ERR_CONNECT_TIMEOUT`). Bearer tokens, image data, device IDs and
+user addresses are never included, nor Local Claude's folders, which hold them.
+The same structured failure is appended to
 `<LOGS_DIR>/<YYYY-MM-DD>.log` (UTC), which can be watched with:
 
 ```bash

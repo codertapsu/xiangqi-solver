@@ -118,13 +118,19 @@ describe('AnalysisController', () => {
     it('delegates a valid upload to the service', async () => {
       const { controller, service } = buildController();
       const dto = new AnalyzeScreenshotDto();
-      const result = await controller.analyzeScreenshot(fakeFile(), dto, '  device-main  ');
+      const result = await controller.analyzeScreenshot(
+        fakeFile(),
+        dto,
+        '  device-main  ',
+        '203.0.113.7',
+      );
       expect(service.analyzeScreenshot).toHaveBeenCalledTimes(1);
       // Not streamed, so the app's 60 s limit applies: the local bridge gets a
       // capped budget and the cloud fallback still has time to answer.
       expect(service.analyzeScreenshot).toHaveBeenCalledWith(
         expect.objectContaining({
           deviceId: 'device-main',
+          clientIp: '203.0.113.7',
           localBudgetMs: SYNC_LOCAL_VISION_BUDGET_MS,
         }),
       );
@@ -132,7 +138,7 @@ describe('AnalysisController', () => {
     });
   });
 
-  it('forwards the device ID for streaming screenshot analysis', async () => {
+  it('forwards the device ID and the address for streaming screenshot analysis', async () => {
     const { controller, service } = buildController();
     const response = {
       status: jest.fn().mockReturnThis(),
@@ -146,10 +152,11 @@ describe('AnalysisController', () => {
       new AnalyzeScreenshotDto(),
       response,
       '  device-stream  ',
+      '198.51.100.7',
     );
 
     expect(service.analyzeScreenshot).toHaveBeenCalledWith(
-      expect.objectContaining({ deviceId: 'device-stream' }),
+      expect.objectContaining({ deviceId: 'device-stream', clientIp: '198.51.100.7' }),
     );
     // Keep-alives hold the stream open, so the bridge keeps its full timeout.
     expect(service.analyzeScreenshot.mock.calls[0][0].localBudgetMs).toBeUndefined();
@@ -233,18 +240,20 @@ describe('AnalysisController', () => {
     });
   });
 
-  it('forwards the device ID for vision-only extraction', async () => {
+  it('forwards the device ID and the address for vision-only extraction', async () => {
     const { controller, service } = buildController();
 
     const result = await controller.extractScreenshot(
       fakeFile(),
       new ExtractScreenshotDto(),
       '  device-extract  ',
+      '2001:db8::7',
     );
 
     expect(service.extractBoard).toHaveBeenCalledWith(
       expect.objectContaining({
         deviceId: 'device-extract',
+        clientIp: '2001:db8::7',
         localBudgetMs: SYNC_LOCAL_VISION_BUDGET_MS,
       }),
     );

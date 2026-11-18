@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { ErrorLogService } from '../../logging/error-log.service';
 import { ExtractBoardStateInput } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
-import { LocalClaudeVisionProvider } from './local-claude.provider';
+import { LOCAL_CLAUDE_SYSTEM_PROMPT, LocalClaudeVisionProvider } from './local-claude.provider';
 
 const VALID_BOARD = JSON.stringify({
   boardDetected: true,
@@ -25,13 +25,28 @@ const VALID_BOARD = JSON.stringify({
   warnings: [],
 });
 
+/** Shaped like the app's device IDs: base64, mixed case, `+` and `=`. */
+const DEVICE = 'JsGq+sH8DLHzw86iMf20eJsmmH3dLezoeAlhNPJl60w=';
+/** Its folder, named the way Mother Claude names folders. */
+const DEVICE_FOLDER = 'jsgq-sh8dlhzw86imf20ejsmmh3dlezoealhnpjl60w-';
+const OTHER_DEVICE = 'device-two-0001';
+
+/** Noon on 2026-11-18 in Asia/Ho_Chi_Minh (UTC+7), the configured time zone. */
+const NOW = '2026-11-18T05:00:00Z';
+/** The device's folder for that day, with the default template. */
+const TODAY_FOLDER = `xiangqi-solver/${DEVICE_FOLDER}/2026-11-18`;
+
 const input: ExtractBoardStateInput = {
   imageBuffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
   mimeType: 'image/png',
   sideToMoveHint: 'red',
+  deviceId: DEVICE,
 };
 
 const BASE = 'http://127.0.0.1:5612';
+const ENDPOINT = `${BASE}/v1/messages`;
+const CONV_A = '0b0c5c1e-1f4a-4c55-9a3e-6a2f1c0d9e11';
+const CONV_B = '7d3f2a90-52c4-4e1b-8f6d-0c9a1b2e3f44';
 
 function configWith(ai: Record<string, unknown> = {}): ConfigService {
   return {
@@ -40,10 +55,11 @@ function configWith(ai: Record<string, unknown> = {}): ConfigService {
         ? {
             localClaudeUrl: BASE,
             localClaudeToken: '',
-            localClaudeModel: '',
+            localClaudeModel: 'opus',
             localClaudeEffort: '',
-            localClaudeCwd: '',
-            localClaudePermissionMode: 'default',
+            localClaudeMaxTokens: 16_384,
+            localClaudeClientId: 'xiangqi-solver/{deviceId}/{date}',
+            localClaudeTimeZone: 'Asia/Ho_Chi_Minh',
             localClaudeTimeoutMs: 180_000,
             ...ai,
           }
@@ -51,34 +67,54 @@ function configWith(ai: Record<string, unknown> = {}): ConfigService {
   } as unknown as ConfigService;
 }
 
-/** A bridge response whose body is read with `text()`, as the provider does. */
-function reply(status: number, body: unknown): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    text: async () => (body === undefined ? '' : JSON.stringify(body)),
-  } as unknown as Response;
+/** A Claude API message, as Mother Claude answers a request that does not stream. */
+function message(
+  options: {
+    text?: string;
+    conversationId?: string | null;
+    stopReason?: string;
+    content?: unknown[];
+  } = {},
+): Response {
+  const conversationId = options.conversationId === undefined ? CONV_A : options.conversationId;
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'request-id': 'req_ok',
+  };
+  if (conversationId) headers['x-conversation-id'] = conversationId;
+  return new Response(
+    JSON.stringify({
+      id: 'msg_mc0123456789abcdef0123',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-opus-5-5',
+      content: options.content ?? [{ type: 'text', text: options.text ?? VALID_BOARD }],
+      stop_reason: options.stopReason ?? 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: 1200, output_tokens: 300 },
+    }),
+    { status: 200, headers },
+  );
 }
 
-const created = (threadId = 'thread-1') => reply(201, { thread_id: threadId, status: 'created' });
-
-const ran = (text: string = VALID_BOARD, extra: Record<string, unknown> = {}) =>
-  reply(200, {
-    operation_id: 'op-1',
-    thread_id: 'thread-1',
-    turn_id: 'turn-1',
-    status: 'completed',
-    result: { result: text, is_error: false, subtype: 'success', ...extra },
-  });
-
-const closed = () => reply(200, { thread_id: 'thread-1', status: 'closed', purged: false });
+/** The Claude API's error envelope, with Mother Claude's own `code` when given. */
+function apiError(status: number, type: string, text: string, code?: string): Response {
+  return new Response(
+    JSON.stringify({
+      type: 'error',
+      error: { type, message: text, ...(code ? { code } : {}) },
+      request_id: 'req_err',
+    }),
+    { status, headers: { 'content-type': 'application/json', 'request-id': 'req_err' } },
+  );
+}
 
 interface Call {
   url: string;
   options: RequestInit;
 }
 
-/** Drive the three-call lifecycle with a queue of scripted responses. */
+/** Answers each request with the next scripted response (the last one repeats). */
 function scriptFetch(responses: (Response | Error)[]): Call[] {
   const calls: Call[] = [];
   let index = 0;
@@ -86,9 +122,39 @@ function scriptFetch(responses: (Response | Error)[]): Call[] {
     calls.push({ url, options });
     const next = responses[Math.min(index, responses.length - 1)];
     index += 1;
-    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+    // A clone, so the same scripted answer can be read more than once.
+    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next.clone());
   }) as unknown as typeof fetch;
   return calls;
+}
+
+/** A request's headers, by lower-case name. */
+function headersOf(call: Call): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries((call.options.headers ?? {}) as Record<string, string>).map(([k, v]) => [
+      k.toLowerCase(),
+      v,
+    ]),
+  );
+}
+
+interface SentBody {
+  model?: string;
+  max_tokens: number;
+  system: string;
+  messages: {
+    role: string;
+    content: {
+      type: string;
+      text?: string;
+      source?: { type: string; media_type: string; data: string };
+    }[];
+  }[];
+  output_config?: { effort: string };
+}
+
+function bodyOf(call: Call): SentBody {
+  return JSON.parse(String(call.options.body)) as SentBody;
 }
 
 function codeOf(err: unknown): string | undefined {
@@ -97,6 +163,29 @@ function codeOf(err: unknown): string | undefined {
   return body && typeof body === 'object'
     ? ((body as Record<string, unknown>).code as string)
     : undefined;
+}
+
+/** Fakes the clock only: timers, promises and streams keep running for real. */
+function setClock(iso: string): void {
+  jest.useFakeTimers({
+    now: new Date(iso),
+    doNotFake: [
+      'hrtime',
+      'nextTick',
+      'performance',
+      'queueMicrotask',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'requestIdleCallback',
+      'cancelIdleCallback',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  });
 }
 
 describe('LocalClaudeVisionProvider', () => {
@@ -108,6 +197,7 @@ describe('LocalClaudeVisionProvider', () => {
   let loggerWarnSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    setClock(NOW);
     logMock = jest.fn();
     errorLog = { log: logMock } as unknown as ErrorLogService;
     loggerErrorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
@@ -116,6 +206,7 @@ describe('LocalClaudeVisionProvider', () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     global.fetch = realFetch;
     loggerErrorSpy.mockRestore();
     loggerLogSpy.mockRestore();
@@ -128,282 +219,595 @@ describe('LocalClaudeVisionProvider', () => {
     expect(typeof provider.extractBoardState).toBe('function');
   });
 
-  it('creates a conversation, runs one turn with the image, then closes it', async () => {
-    const calls = scriptFetch([created(), ran(), closed()]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+  describe('the request', () => {
+    it("sends the board as one Claude API message, in the device's folder for the day", async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
 
-    const result = await provider.extractBoardState(input);
+      const result = await provider.extractBoardState(input);
 
-    expect(result.boardDetected).toBe(true);
-    expect(result.sideToMove).toBe('red');
-    expect(result.warnings).toEqual([]);
-    expect(calls).toHaveLength(3);
+      expect(result.boardDetected).toBe(true);
+      expect(result.sideToMove).toBe('red');
+      expect(result.warnings).toEqual([]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe(ENDPOINT);
+      expect(calls[0].options.method).toBe('POST');
 
-    // 1. A conversation of its own — never POST /chat, which would re-point the
-    //    bridge's current conversation out from under whoever is using it.
-    expect(calls[0].url).toBe(`${BASE}/threads`);
-    expect(calls[0].options.method).toBe('POST');
-    const create = JSON.parse(String(calls[0].options.body)) as Record<string, unknown>;
-    expect(create.permission_mode).toBe('default');
-    expect(create.setting_sources).toEqual([]);
-    expect(create.disallowed_tools).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write']));
-    // Blank config values are omitted so the bridge's own defaults apply.
-    expect(create).not.toHaveProperty('model');
-    expect(create).not.toHaveProperty('effort');
-    expect(create).not.toHaveProperty('cwd');
+      const headers = headersOf(calls[0]);
+      expect(headers['content-type']).toBe('application/json');
+      expect(headers['anthropic-version']).toBe('2023-06-01');
+      expect(headers['x-client-id']).toBe(TODAY_FOLDER);
+      expect(headers['x-conversation-id']).toBe('latest');
+      expect(headers.authorization).toBeUndefined();
 
-    // 2. The turn carries the image and the prompt, with the side hint appended.
-    expect(calls[1].url).toBe(`${BASE}/threads/thread-1/run`);
-    const run = JSON.parse(String(calls[1].options.body)) as {
-      input: { type: string; url?: string; text?: string }[];
-    };
-    expect(run.input[0].type).toBe('image');
-    expect(run.input[0].url).toBe(`data:image/png;base64,${input.imageBuffer.toString('base64')}`);
-    expect(run.input[1].text).toContain(BOARD_EXTRACTION_PROMPT);
-    expect(run.input[1].text).toContain("it is red's turn to move");
+      const body = bodyOf(calls[0]);
+      expect(body.model).toBe('opus');
+      expect(body.max_tokens).toBe(16_384);
+      expect(body.system).toBe(LOCAL_CLAUDE_SYSTEM_PROMPT);
+      expect(body.system.startsWith(BOARD_EXTRACTION_PROMPT)).toBe(true);
+      expect(body.system).toContain('Read ONLY the image in the latest user message');
+      expect(body).not.toHaveProperty('output_config');
+      expect(body).not.toHaveProperty('stream');
+      expect(body).not.toHaveProperty('tools');
 
-    // 3. Cleanup.
-    expect(calls[2].url).toBe(`${BASE}/threads/thread-1`);
-    expect(calls[2].options.method).toBe('DELETE');
-    expect(logMock).not.toHaveBeenCalled();
-  });
-
-  it('omits the side hint when none is given', async () => {
-    const calls = scriptFetch([created(), ran(), closed()]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    await provider.extractBoardState({ ...input, sideToMoveHint: undefined });
-
-    const run = JSON.parse(String(calls[1].options.body)) as { input: { text?: string }[] };
-    expect(run.input[1].text).toBe(BOARD_EXTRACTION_PROMPT);
-  });
-
-  it('passes the configured model, effort and cwd, and prefers a cascade override', async () => {
-    const calls = scriptFetch([created(), ran(), closed()]);
-    const provider = new LocalClaudeVisionProvider(
-      configWith({
-        localClaudeModel: 'sonnet',
-        localClaudeEffort: 'high',
-        localClaudeCwd: '/srv/boards',
-        localClaudePermissionMode: 'plan',
-      }),
-      errorLog,
-    );
-
-    await provider.extractBoardState({ ...input, modelOverride: 'opus' });
-
-    const create = JSON.parse(String(calls[0].options.body)) as Record<string, unknown>;
-    expect(create.model).toBe('opus');
-    expect(create.effort).toBe('high');
-    expect(create.cwd).toBe('/srv/boards');
-    expect(create.permission_mode).toBe('plan');
-  });
-
-  it('sends a bearer token only when one is configured', async () => {
-    let calls = scriptFetch([created(), ran(), closed()]);
-    await new LocalClaudeVisionProvider(configWith(), errorLog).extractBoardState(input);
-    for (const call of calls) {
-      const headers = (call.options.headers ?? {}) as Record<string, string>;
-      expect(headers.Authorization).toBeUndefined();
-    }
-
-    calls = scriptFetch([created(), ran(), closed()]);
-    await new LocalClaudeVisionProvider(
-      configWith({ localClaudeToken: 'secret-token' }),
-      errorLog,
-    ).extractBoardState(input);
-    for (const call of calls) {
-      const headers = (call.options.headers ?? {}) as Record<string, string>;
-      expect(headers.Authorization).toBe('Bearer secret-token');
-    }
-  });
-
-  it('reports a bridge that has not been started as unavailable, not as a model failure', async () => {
-    scriptFetch([
-      reply(503, {
-        error: { code: 'bridge_not_started', message: 'The Claude bridge has not been started.' },
-      }),
-    ]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    await expect(provider.extractBoardState(input)).rejects.toThrow(/bridge_not_started/);
-    await expect(provider.extractBoardState(input)).rejects.toMatchObject({});
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_UNAVAILABLE');
-  });
-
-  it('reports a signed-out Claude as unavailable', async () => {
-    scriptFetch([
-      created(),
-      reply(401, {
-        error: { code: 'claude_login_required', message: 'Not logged in · Please run /login' },
-      }),
-      closed(),
-    ]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_UNAVAILABLE');
-    expect(logMock).toHaveBeenCalledWith(
-      'local-claude',
-      expect.objectContaining({ bridgeCode: 'claude_login_required' }),
-    );
-  });
-
-  it('closes the conversation even when the turn fails', async () => {
-    const calls = scriptFetch([
-      created(),
-      reply(502, { error: { code: 'claude_error', message: 'the model fell over' } }),
-      closed(),
-    ]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_API_ERROR');
-    // A failed turn must not leak a conversation on the bridge.
-    expect(calls).toHaveLength(3);
-    expect(calls[2].options.method).toBe('DELETE');
-  });
-
-  it('treats a completed-but-errored turn as a failure rather than board text', async () => {
-    scriptFetch([
-      created(),
-      ran('Not logged in · Please run /login', { is_error: true }),
-      closed(),
-    ]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_API_ERROR');
-    expect(err).toEqual(expect.objectContaining({ message: expect.any(String) }));
-  });
-
-  it('rejects a turn that never reached a completed state', async () => {
-    scriptFetch([created(), reply(200, { status: 'running', result: null }), closed()]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_API_ERROR');
-  });
-
-  it('rejects an empty answer', async () => {
-    scriptFetch([created(), ran('   '), closed()]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_EMPTY_RESPONSE');
-  });
-
-  it('reports a truncated answer as truncation, not as an unreadable screenshot', async () => {
-    // Non-empty but cut off mid-JSON. Calling this "the screenshot may not
-    // clearly show a board" would send the user to retake a perfectly good one.
-    scriptFetch([
-      created(),
-      ran('{"boardDetected": true, "grid": ["....k...', { stop_reason: 'max_tokens' }),
-      closed(),
-    ]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_OUTPUT_TRUNCATED');
-    expect(logMock).toHaveBeenCalledWith(
-      'local-claude',
-      expect.objectContaining({ stopReason: 'max_tokens' }),
-    );
-  });
-
-  it('rejects an answer that is not a board, and logs a bounded snippet', async () => {
-    scriptFetch([created(), ran('I am afraid I cannot see a board here.'), closed()]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_INVALID_RESPONSE');
-    expect(logMock).toHaveBeenCalledWith(
-      'vision-invalid',
-      expect.objectContaining({
-        rawResponseSnippet: expect.stringContaining('cannot see a board'),
-      }),
-    );
-  });
-
-  it('keeps a good board when cleanup fails, and says so', async () => {
-    scriptFetch([created(), ran(), reply(500, { error: { code: 'internal_error' } })]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const result = await provider.extractBoardState(input);
-
-    // The board was read; a lingering conversation is untidy, not wrong, and is
-    // not worth discarding the answer the user is waiting for.
-    expect(result.boardDetected).toBe(true);
-    expect(result.warnings).toEqual([expect.stringContaining('could not be confirmed')]);
-    expect(loggerWarnSpy).toHaveBeenCalled();
-  });
-
-  it('surfaces a transport failure as a timeout when the deadline fired', async () => {
-    const abort = new Error('This operation was aborted');
-    abort.name = 'AbortError';
-    scriptFetch([abort]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_TIMEOUT');
-    expect(logMock).toHaveBeenCalledWith(
-      'local-claude',
-      expect.objectContaining({ timedOut: true }),
-    );
-  });
-
-  it.each([
-    ['a request budget shorter than the configured timeout wins', 40_000, 40_000],
-    ['the configured timeout caps a longer request budget', 600_000, 180_000],
-    ['no request budget keeps the configured timeout', undefined, 180_000],
-  ])('%s', async (_case, budget, expected) => {
-    scriptFetch([created(), ran(), closed()]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-    await provider.extractBoardState({ ...input, timeoutMs: budget });
-
-    const started = loggerLogSpy.mock.calls
-      .map(([message]) => String(message))
-      .find((message) => message.startsWith('Local Claude request started'));
-    expect(started).toContain(`"timeoutMs":${expected}`);
-  });
-
-  it('describes an unreachable bridge without losing the underlying cause', async () => {
-    const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5612'), {
-      code: 'ECONNREFUSED',
-      port: 5612,
+      expect(body.messages).toHaveLength(1);
+      expect(body.messages[0].role).toBe('user');
+      const [image, text] = body.messages[0].content;
+      expect(image).toEqual({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: 'image/png',
+          data: input.imageBuffer.toString('base64'),
+        },
+      });
+      expect(text.type).toBe('text');
+      expect(text.text).toContain('only that board');
+      expect(text.text).toContain("it is red's turn to move");
     });
-    scriptFetch([Object.assign(new Error('fetch failed'), { cause })]);
-    const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
 
-    const err = await provider.extractBoardState(input).catch((e: unknown) => e);
-    expect(codeOf(err)).toBe('VISION_API_ERROR');
-    // "fetch failed" alone is useless; the real reason lives on `cause`.
-    const [, fields] = logMock.mock.calls[0] as [string, Record<string, unknown>];
-    expect(JSON.stringify(fields.networkError)).toContain('ECONNREFUSED');
+    it('leaves the side hint out when there is none', async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState({ ...input, sideToMoveHint: undefined });
+
+      const text = bodyOf(calls[0]).messages[0].content[1].text;
+      expect(text).not.toContain('HINT');
+    });
+
+    it('sends effort in output_config, leaves a blank model to the server, and caps max_tokens', async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({ localClaudeModel: '', localClaudeEffort: 'high', localClaudeMaxTokens: 4096 }),
+        errorLog,
+      );
+
+      await provider.extractBoardState(input);
+
+      const body = bodyOf(calls[0]);
+      expect(body).not.toHaveProperty('model');
+      expect(body.output_config).toEqual({ effort: 'high' });
+      expect(body.max_tokens).toBe(4096);
+    });
+
+    it('sends the bearer token only when one is configured', async () => {
+      let calls = scriptFetch([message()]);
+      await new LocalClaudeVisionProvider(configWith(), errorLog).extractBoardState(input);
+      expect(headersOf(calls[0]).authorization).toBeUndefined();
+
+      calls = scriptFetch([message()]);
+      await new LocalClaudeVisionProvider(
+        configWith({ localClaudeToken: 'secret-token' }),
+        errorLog,
+      ).extractBoardState(input);
+      expect(headersOf(calls[0]).authorization).toBe('Bearer secret-token');
+    });
   });
 
-  it('never logs the bearer token or the image bytes', async () => {
-    scriptFetch([
-      created(),
-      reply(502, { error: { code: 'claude_error', message: 'nope' } }),
-      closed(),
-    ]);
-    const provider = new LocalClaudeVisionProvider(
-      configWith({ localClaudeToken: 'super-secret' }),
-      errorLog,
+  describe('grouping', () => {
+    it("sends every read of a device's day with the same two headers, and only the new image", async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      for (let read = 0; read < 3; read += 1) await provider.extractBoardState(input);
+
+      expect(calls).toHaveLength(3);
+      for (const call of calls) {
+        expect(headersOf(call)['x-client-id']).toBe(TODAY_FOLDER);
+        expect(headersOf(call)['x-conversation-id']).toBe('latest');
+        expect(bodyOf(call).messages).toHaveLength(1);
+        // A system prompt that changed would start another conversation.
+        expect(bodyOf(call).system).toBe(LOCAL_CLAUDE_SYSTEM_PROMPT);
+      }
+    });
+
+    it("moves to the next day's folder at midnight in the configured time zone", async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      setClock('2026-11-18T16:59:00Z'); // 23:59 on the 18th in Asia/Ho_Chi_Minh
+      await provider.extractBoardState(input);
+      setClock('2026-11-18T17:01:00Z'); // 00:01 on the 19th
+      await provider.extractBoardState(input);
+
+      expect(calls.map((c) => headersOf(c)['x-client-id'])).toEqual([
+        `xiangqi-solver/${DEVICE_FOLDER}/2026-11-18`,
+        `xiangqi-solver/${DEVICE_FOLDER}/2026-11-19`,
+      ]);
+      expect(calls.every((c) => headersOf(c)['x-conversation-id'] === 'latest')).toBe(true);
+    });
+
+    it("takes the day from the configured time zone, not the host's", async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({ localClaudeTimeZone: 'UTC' }),
+        errorLog,
+      );
+
+      setClock('2026-11-18T17:01:00Z'); // the 19th in Asia/Ho_Chi_Minh, still the 18th in UTC
+      await provider.extractBoardState(input);
+
+      expect(headersOf(calls[0])['x-client-id']).toBe(`xiangqi-solver/${DEVICE_FOLDER}/2026-11-18`);
+    });
+
+    it('keeps a device ID to one folder, whatever characters it holds', async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      // Base64 can hold `/`, which would otherwise add a folder.
+      await provider.extractBoardState({ ...input, deviceId: 'Kq/9+zZ=X..' });
+
+      expect(headersOf(calls[0])['x-client-id']).toBe('xiangqi-solver/kq-9-zz-x../2026-11-18');
+    });
+
+    it.each([
+      ['an IPv4 address', '203.0.113.7', 'xiangqi-solver/203.0.113.7/2026-11-18'],
+      [
+        'an IPv4 address on a dual-stack socket',
+        '::ffff:203.0.113.7',
+        'xiangqi-solver/203.0.113.7/2026-11-18',
+      ],
+      ['an IPv6 address', '2001:DB8::1', 'xiangqi-solver/2001-db8--1/2026-11-18'],
+      ['no address', undefined, 'xiangqi-solver/unknown/2026-11-18'],
+    ])('fills in a template of its own: grouped by %s', async (_case, clientIp, expected) => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({ localClaudeClientId: 'xiangqi-solver/{ip}/{date}' }),
+        errorLog,
+      );
+
+      await provider.extractBoardState({ ...input, clientIp });
+
+      expect(headersOf(calls[0])['x-client-id']).toBe(expected);
+      expect(headersOf(calls[0])['x-conversation-id']).toBe('latest');
+    });
+
+    it('uses the default template when none is configured', async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({ localClaudeClientId: '  ' }),
+        errorLog,
+      );
+
+      await provider.extractBoardState(input);
+
+      expect(headersOf(calls[0])['x-client-id']).toBe(TODAY_FOLDER);
+    });
+
+    it.each([
+      ['no device ID', undefined],
+      ['a device ID with nothing usable in it', '........'],
+    ])('reads with %s in one-off conversations, never merged', async (_case, deviceId) => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState({ ...input, deviceId });
+      await provider.extractBoardState({ ...input, deviceId });
+
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(headersOf(call)['x-client-id']).toBe('xiangqi-solver/anonymous/2026-11-18');
+        expect(headersOf(call)['x-conversation-id']).toBeUndefined();
+      }
+    });
+
+    it("reads on an override model in a one-off conversation in the device's folder", async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState({ ...input, modelOverride: 'sonnet' });
+
+      // A second opinion on the same image: the day's conversation would show
+      // it the first read's answer.
+      expect(headersOf(calls[0])['x-client-id']).toBe(TODAY_FOLDER);
+      expect(headersOf(calls[0])['x-conversation-id']).toBeUndefined();
+      expect(bodyOf(calls[0]).model).toBe('sonnet');
+    });
+
+    it('reads in a one-off conversation when the latest one is busy (409)', async () => {
+      const calls = scriptFetch([
+        apiError(409, 'conflict_error', 'This conversation is answering another request.'),
+        message({ conversationId: CONV_B }),
+        message({ conversationId: CONV_A }),
+      ]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const busy = await provider.extractBoardState(input);
+      await provider.extractBoardState(input);
+
+      expect(busy.boardDetected).toBe(true);
+      // The next read goes back to the folder's latest conversation.
+      expect(calls.map((c) => headersOf(c)['x-conversation-id'])).toEqual([
+        'latest',
+        undefined,
+        'latest',
+      ]);
+      expect(calls.every((c) => headersOf(c)['x-client-id'] === TODAY_FOLDER)).toBe(true);
+      expect(loggerWarnSpy).toHaveBeenCalledWith(expect.stringContaining('HTTP 409'));
+    });
+
+    it('sends a busy read once more, and only once', async () => {
+      const calls = scriptFetch([apiError(409, 'conflict_error', 'Busy.')]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect(calls.map((c) => headersOf(c)['x-conversation-id'])).toEqual(['latest', undefined]);
+    });
+
+    it('never sends a one-off read twice, even on a 409', async () => {
+      const calls = scriptFetch([apiError(409, 'conflict_error', 'Busy.')]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider
+        .extractBoardState({ ...input, deviceId: undefined })
+        .catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect(calls).toHaveLength(1);
+    });
+
+    it('never sends a read again on a 404', async () => {
+      const calls = scriptFetch([apiError(404, 'not_found_error', 'Not found.')]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect(calls).toHaveLength(1);
+    });
+
+    it("runs a folder's reads one at a time, and other reads alongside", async () => {
+      const calls: Call[] = [];
+      let answerFirst: (r: Response) => void = () => undefined;
+      global.fetch = jest.fn().mockImplementation((url: string, options: RequestInit) => {
+        calls.push({ url, options });
+        if (calls.length === 1) {
+          return new Promise<Response>((resolve) => {
+            answerFirst = resolve;
+          });
+        }
+        return Promise.resolve(message());
+      }) as unknown as typeof fetch;
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const first = provider.extractBoardState(input);
+      const second = provider.extractBoardState(input);
+      // Another device's folder, and a one-off read in this one, do not wait.
+      await provider.extractBoardState({ ...input, deviceId: OTHER_DEVICE });
+      await provider.extractBoardState({ ...input, modelOverride: 'sonnet' });
+
+      expect(calls).toHaveLength(3);
+      expect(headersOf(calls[1])['x-client-id']).toBe('xiangqi-solver/device-two-0001/2026-11-18');
+      expect(headersOf(calls[2])['x-conversation-id']).toBeUndefined();
+
+      answerFirst(message());
+      await first;
+      await second;
+
+      expect(calls).toHaveLength(4);
+      expect(headersOf(calls[3])['x-client-id']).toBe(TODAY_FOLDER);
+      expect(headersOf(calls[3])['x-conversation-id']).toBe('latest');
+    });
+
+    it('gives up waiting behind a slow read at its own deadline', async () => {
+      let answerFirst: (r: Response) => void = () => undefined;
+      const calls: Call[] = [];
+      global.fetch = jest.fn().mockImplementation((url: string, options: RequestInit) => {
+        calls.push({ url, options });
+        return new Promise<Response>((resolve) => {
+          answerFirst = resolve;
+        });
+      }) as unknown as typeof fetch;
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const first = provider.extractBoardState(input);
+      const err = await provider
+        .extractBoardState({ ...input, timeoutMs: 30 })
+        .catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_TIMEOUT');
+      expect(calls).toHaveLength(1);
+      expect(logMock).toHaveBeenCalledWith(
+        'local-claude',
+        expect.objectContaining({ queued: true, timedOut: true }),
+      );
+
+      answerFirst(message());
+      await first;
+    });
+  });
+
+  describe('the answer', () => {
+    it('reads only the text blocks of the answer', async () => {
+      const half = Math.floor(VALID_BOARD.length / 2);
+      scriptFetch([
+        message({
+          content: [
+            { type: 'thinking', thinking: 'Scanning the top row first.', signature: 'sig' },
+            { type: 'text', text: VALID_BOARD.slice(0, half) },
+            { type: 'text', text: VALID_BOARD.slice(half) },
+          ],
+        }),
+      ]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const result = await provider.extractBoardState(input);
+
+      expect(result.boardDetected).toBe(true);
+    });
+
+    it('logs the conversation the answer names', async () => {
+      scriptFetch([message({ conversationId: CONV_B })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState(input);
+
+      const completed = loggerLogSpy.mock.calls
+        .map(([text]) => String(text))
+        .find((text) => text.startsWith('Local Claude request completed'));
+      expect(completed).toContain(`"conversationId":"${CONV_B}"`);
+      expect(completed).toContain('"conversation":"latest"');
+    });
+
+    it('reports an answer cut off by max_tokens as truncation', async () => {
+      // Non-empty but cut off mid-JSON. Calling this "the screenshot may not
+      // clearly show a board" would send the user to retake a perfectly good one.
+      scriptFetch([
+        message({ text: '{"boardDetected": true, "grid": ["....k...', stopReason: 'max_tokens' }),
+      ]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_OUTPUT_TRUNCATED');
+      expect(logMock).toHaveBeenCalledWith(
+        'local-claude',
+        expect.objectContaining({ stopReason: 'max_tokens' }),
+      );
+    });
+
+    it('reports a refusal as an API error', async () => {
+      scriptFetch([message({ text: '', stopReason: 'refusal' })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect(logMock).toHaveBeenCalledWith(
+        'local-claude',
+        expect.objectContaining({ stopReason: 'refusal' }),
+      );
+    });
+
+    it('rejects an empty answer', async () => {
+      scriptFetch([message({ text: '   ' })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+      expect(codeOf(err)).toBe('VISION_EMPTY_RESPONSE');
+    });
+
+    it('rejects a success that is not a message', async () => {
+      scriptFetch([new Response('{}', { status: 200 })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+    });
+
+    it('rejects an answer that is not a board, and logs a bounded snippet', async () => {
+      scriptFetch([message({ text: 'I am afraid I cannot see a board here.' })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+      expect(codeOf(err)).toBe('VISION_INVALID_RESPONSE');
+      expect(logMock).toHaveBeenCalledWith(
+        'vision-invalid',
+        expect.objectContaining({
+          rawResponseSnippet: expect.stringContaining('cannot see a board'),
+        }),
+      );
+    });
+  });
+
+  describe('errors', () => {
+    it.each([
+      [
+        503,
+        'api_error',
+        'The HTTP API has not been started.',
+        'bridge_not_started',
+        'VISION_UNAVAILABLE',
+      ],
+      [
+        401,
+        'authentication_error',
+        'Not logged in · Please run /login',
+        'claude_login_required',
+        'VISION_UNAVAILABLE',
+      ],
+      [
+        503,
+        'api_error',
+        'The Claude Code runtime exited.',
+        'runtime_unavailable',
+        'VISION_UNAVAILABLE',
+      ],
+      [
+        401,
+        'authentication_error',
+        'This server takes requests with its key.',
+        'api_key_required',
+        'VISION_UNAVAILABLE',
+      ],
+      [
+        401,
+        'authentication_error',
+        'A tunneled request needs the key.',
+        'tunneled_request_requires_token',
+        'VISION_UNAVAILABLE',
+      ],
+      [403, 'permission_error', 'Not allowed.', undefined, 'VISION_UNAVAILABLE'],
+      [504, 'timeout_error', 'The answer took too long.', undefined, 'VISION_TIMEOUT'],
+      [429, 'rate_limit_error', 'Rate limited.', undefined, 'VISION_API_ERROR'],
+      [529, 'overloaded_error', 'Overloaded.', undefined, 'VISION_API_ERROR'],
+      [400, 'invalid_request_error', 'model: Field required', undefined, 'VISION_API_ERROR'],
+    ])(
+      'maps HTTP %d %s (%s) from the error envelope',
+      async (status, type, text, code, expected) => {
+        scriptFetch([apiError(status, type, text, code)]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+        expect(codeOf(err)).toBe(expected);
+        expect((err as Error).message).toContain(`(HTTP ${status}, ${code ?? type})`);
+        expect((err as Error).message).toContain(text);
+        expect(logMock).toHaveBeenCalledWith(
+          'local-claude',
+          expect.objectContaining({
+            status,
+            errorType: type,
+            ...(code ? { errorCode: code } : {}),
+            requestId: 'req_err',
+          }),
+        );
+      },
     );
 
-    await provider.extractBoardState(input).catch(() => undefined);
+    it('surfaces a Mother Claude too old for `latest` (400) as an API error', async () => {
+      const refusal = 'x-conversation-id: "latest" is not a conversation id.';
+      const calls = scriptFetch([apiError(400, 'invalid_request_error', refusal)]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
 
-    const logged = JSON.stringify(logMock.mock.calls);
-    expect(logged).not.toContain('super-secret');
-    expect(logged).not.toContain(input.imageBuffer.toString('base64'));
-    // The size is useful and safe; the bytes are not.
-    expect(logMock).toHaveBeenCalledWith(
-      'local-claude',
-      expect.objectContaining({ imageBytes: input.imageBuffer.byteLength }),
-    );
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      // AiService falls back to the cloud provider with this in its warning.
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect((err as Error).message).toContain(refusal);
+      expect(calls).toHaveLength(1);
+    });
+
+    it("reports a tunnel's own error page without sending the read again", async () => {
+      const offline = new Response(
+        '<!DOCTYPE html><html><body>The endpoint codertapsu.ngrok.app is offline. ' +
+          'ERR_NGROK_3200</body></html>',
+        { status: 404, headers: { 'content-type': 'text/html' } },
+      );
+      const calls = scriptFetch([offline]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect(logMock).toHaveBeenCalledWith(
+        'local-claude',
+        expect.objectContaining({
+          status: 404,
+          bodySnippet: expect.stringContaining('ERR_NGROK_3200'),
+        }),
+      );
+      expect(calls).toHaveLength(1);
+    });
+
+    it('surfaces a transport failure as a timeout when the deadline fired', async () => {
+      const abort = new Error('This operation was aborted');
+      abort.name = 'AbortError';
+      scriptFetch([abort]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+      expect(codeOf(err)).toBe('VISION_TIMEOUT');
+      expect(logMock).toHaveBeenCalledWith(
+        'local-claude',
+        expect.objectContaining({ timedOut: true }),
+      );
+    });
+
+    it.each([
+      ['a request budget shorter than the configured timeout wins', 40_000, 40_000],
+      ['the configured timeout caps a longer request budget', 600_000, 180_000],
+      ['no request budget keeps the configured timeout', undefined, 180_000],
+    ])('%s', async (_case, budget, expected) => {
+      scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState({ ...input, timeoutMs: budget });
+
+      const started = loggerLogSpy.mock.calls
+        .map(([text]) => String(text))
+        .find((text) => text.startsWith('Local Claude request started'));
+      expect(started).toContain(`"timeoutMs":${expected}`);
+    });
+
+    it('describes an unreachable server without losing the underlying cause', async () => {
+      const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5612'), {
+        code: 'ECONNREFUSED',
+        port: 5612,
+      });
+      scriptFetch([Object.assign(new Error('fetch failed'), { cause })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      // "fetch failed" alone is useless; the real reason lives on `cause`.
+      const [, fields] = logMock.mock.calls[0] as [string, Record<string, unknown>];
+      expect(JSON.stringify(fields.networkError)).toContain('ECONNREFUSED');
+    });
+
+    it('never logs the bearer token, the device, its folder, the address or the image bytes', async () => {
+      scriptFetch([apiError(502, 'api_error', 'nope')]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({
+          localClaudeToken: 'super-secret',
+          localClaudeClientId: 'xiangqi-solver/{deviceId}/{ip}/{date}',
+        }),
+        errorLog,
+      );
+
+      await provider
+        .extractBoardState({ ...input, clientIp: '198.51.100.23' })
+        .catch(() => undefined);
+
+      const logged = JSON.stringify([
+        logMock.mock.calls,
+        loggerErrorSpy.mock.calls,
+        loggerLogSpy.mock.calls,
+        loggerWarnSpy.mock.calls,
+      ]);
+      expect(logged).not.toContain('super-secret');
+      expect(logged).not.toContain(DEVICE);
+      expect(logged).not.toContain(DEVICE_FOLDER);
+      expect(logged).not.toContain('198.51.100.23');
+      expect(logged).not.toContain(input.imageBuffer.toString('base64'));
+      // The size is useful and safe; the bytes are not.
+      expect(logMock).toHaveBeenCalledWith(
+        'local-claude',
+        expect.objectContaining({ imageBytes: input.imageBuffer.byteLength }),
+      );
+    });
   });
 });

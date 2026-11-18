@@ -11,6 +11,12 @@ export interface ExtractBoardStateInput {
   /** Local bridges only: give up after this many ms, if that is sooner than
    *  the bridge's configured timeout (see LocalVisionRouting.localBudgetMs). */
   timeoutMs?: number;
+  /** Local bridges only: the request's `x-device-id`. Local Claude groups a
+   *  device's reads by it (`{deviceId}` in LOCAL_CLAUDE_CLIENT_ID). */
+  deviceId?: string;
+  /** Local bridges only: the end user's IP address (`{ip}` in
+   *  LOCAL_CLAUDE_CLIENT_ID). */
+  clientIp?: string;
 }
 
 /** Structured board state extracted from an image (never a move). */

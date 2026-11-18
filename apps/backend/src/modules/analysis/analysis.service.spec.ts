@@ -83,21 +83,32 @@ describe('AnalysisService', () => {
 
   /** Build a service whose vision stub returns a fixed board (sideToMove 'red')
    *  + the given pieces — for exercising the post-vision pipeline directly. */
-  function serviceWithExtraction(pieces: unknown[], providerName = 'mock'): AnalysisService {
+  function serviceWithExtraction(
+    pieces: unknown[],
+    providerName = 'mock',
+    routings: unknown[] = [],
+  ): AnalysisService {
     const config = buildConfig();
     const aiStub = {
       defaultProvider: 'mock',
       effectiveProviderName: (p?: string) => p ?? 'mock',
-      extractBoardStateForRequest: async () => ({
-        providerName,
-        result: {
-          boardDetected: true,
-          sideToMove: 'red',
-          confidence: 0.5,
-          pieces,
-          warnings: [],
-        },
-      }),
+      extractBoardStateForRequest: async (
+        _input: unknown,
+        _provider: unknown,
+        routing: unknown,
+      ) => {
+        routings.push(routing);
+        return {
+          providerName,
+          result: {
+            boardDetected: true,
+            sideToMove: 'red',
+            confidence: 0.5,
+            pieces,
+            warnings: [],
+          },
+        };
+      },
     } as unknown as AiService;
     const engineService = new EngineService(
       config,
@@ -236,16 +247,23 @@ describe('AnalysisService', () => {
     });
 
     it('reports the provider that actually produced the device-routed extraction', async () => {
+      const routings: unknown[] = [];
       const result = await serviceWithExtraction(
         buildStartPosition(),
         'apikeyfun',
+        routings,
       ).analyzeScreenshot({
         imageBuffer: Buffer.from('fake-png'),
         mimeType: 'image/png',
         deviceId: 'device-allowed',
+        clientIp: '203.0.113.7',
+        localBudgetMs: 40_000,
       });
 
       expect(result.vision).toEqual({ provider: 'apikeyfun', ok: true });
+      expect(routings).toEqual([
+        { deviceId: 'device-allowed', clientIp: '203.0.113.7', localBudgetMs: 40_000 },
+      ]);
     });
   });
 

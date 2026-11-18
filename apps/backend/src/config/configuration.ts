@@ -32,15 +32,18 @@ export interface AppConfig {
     localCodexModel: string;
     localCodexReasoningEffort: string;
     localCodexTimeoutMs: number;
-    /** Mother Claude HTTP bridge used for device-gated Local Claude vision. */
+    /** Mother Claude's Claude API, used for device-gated Local Claude vision. */
     localClaudeUrl: string;
     localClaudeToken: string;
-    /** Blank model/effort values inherit the bridge server defaults. */
+    /** Blank model uses the server's default model; blank effort is left out. */
     localClaudeModel: string;
     localClaudeEffort: string;
-    /** Blank runs in the bridge's own default working directory. */
-    localClaudeCwd: string;
-    localClaudePermissionMode: string;
+    /** `max_tokens` of each read (thinking counts against it too). */
+    localClaudeMaxTokens: number;
+    /** The `X-Client-Id` template: each read's folder, and so its conversation. */
+    localClaudeClientId: string;
+    /** IANA zone of `{date}` in the client ID; blank = this process's. */
+    localClaudeTimeZone: string;
     localClaudeTimeoutMs: number;
     /** Downscale/recompress uploads to the provider's pixel budget pre-call. */
     visionPreprocess: boolean;
@@ -153,8 +156,9 @@ export function configuration(): { app: AppConfig } {
       localClaudeToken: env.LOCAL_CLAUDE_TOKEN,
       localClaudeModel: env.LOCAL_CLAUDE_MODEL,
       localClaudeEffort: env.LOCAL_CLAUDE_EFFORT,
-      localClaudeCwd: env.LOCAL_CLAUDE_CWD,
-      localClaudePermissionMode: env.LOCAL_CLAUDE_PERMISSION_MODE,
+      localClaudeMaxTokens: env.LOCAL_CLAUDE_MAX_TOKENS,
+      localClaudeClientId: env.LOCAL_CLAUDE_CLIENT_ID,
+      localClaudeTimeZone: env.LOCAL_CLAUDE_TIME_ZONE,
       localClaudeTimeoutMs: env.LOCAL_CLAUDE_TIMEOUT_MS,
       visionPreprocess: env.VISION_PREPROCESS,
       visionImageShortSide: env.VISION_IMAGE_SHORT_SIDE,

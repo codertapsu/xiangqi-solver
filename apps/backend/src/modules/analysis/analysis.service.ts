@@ -45,6 +45,8 @@ export interface AnalyzeScreenshotParams extends EngineOptions {
   mimeType: string;
   /** Stable x-device-id used for server-side provider rollout routing. */
   deviceId?: string;
+  /** End user's IP (req.ip), for Local Claude's `{ip}` grouping. */
+  clientIp?: string;
   /** Cap on a local-bridge attempt (see LocalVisionRouting.localBudgetMs). */
   localBudgetMs?: number;
   provider?: AiProviderName;
@@ -64,6 +66,8 @@ export interface ExtractScreenshotParams {
   mimeType: string;
   /** Stable x-device-id used for server-side provider rollout routing. */
   deviceId?: string;
+  /** End user's IP (req.ip), for Local Claude's `{ip}` grouping. */
+  clientIp?: string;
   /** Cap on a local-bridge attempt (see LocalVisionRouting.localBudgetMs). */
   localBudgetMs?: number;
   provider?: AiProviderName;
@@ -155,7 +159,11 @@ export class AnalysisService {
           sideToMoveHint: params.sideToMove,
         },
         params.provider,
-        { deviceId: params.deviceId, localBudgetMs: params.localBudgetMs },
+        {
+          deviceId: params.deviceId,
+          clientIp: params.clientIp,
+          localBudgetMs: params.localBudgetMs,
+        },
       );
       extraction = outcome.result;
       visionName = outcome.providerName;

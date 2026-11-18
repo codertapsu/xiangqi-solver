@@ -372,14 +372,19 @@ describe('AiService Local Codex device routing', () => {
     warnings: warning ? [warning] : [],
   });
 
+  /** Who a provider was told asked: the device and the address. */
+  type Caller = Pick<ExtractBoardStateInput, 'deviceId' | 'clientIp'>;
+
   function localBridge(name: string, options: { localFails?: boolean }) {
     return {
       name,
       calls: 0,
       timeouts: [] as (number | undefined)[],
+      callers: [] as Caller[],
       async extractBoardState(input: ExtractBoardStateInput): Promise<ExtractBoardStateResult> {
         this.calls++;
         this.timeouts.push(input.timeoutMs);
+        this.callers.push({ deviceId: input.deviceId, clientIp: input.clientIp });
         if (options.localFails) throw new Error('bridge unavailable');
         return usable(`from ${name}`);
       },
@@ -397,9 +402,11 @@ describe('AiService Local Codex device routing', () => {
       name: 'apikeyfun',
       calls: 0,
       timeouts: [] as (number | undefined)[],
+      callers: [] as Caller[],
       async extractBoardState(input: ExtractBoardStateInput): Promise<ExtractBoardStateResult> {
         this.calls++;
         this.timeouts.push(input.timeoutMs);
+        this.callers.push({ deviceId: input.deviceId, clientIp: input.clientIp });
         return usable('from standard');
       },
     };
@@ -531,6 +538,23 @@ describe('AiService Local Codex device routing', () => {
     expect(claude.timeouts).toEqual([40_000]);
     // The cloud fallback keeps its own timeout.
     expect(standard.timeouts).toEqual([undefined]);
+  });
+
+  it('hands the device ID and the address to the local bridge only', async () => {
+    const { service, claude, standard } = setup({
+      allowed: true,
+      selected: 'claude',
+      localFails: true,
+    });
+    await service.extractBoardStateForRequest(input, undefined, {
+      deviceId: 'device-allowed',
+      clientIp: '203.0.113.7',
+    });
+
+    // Local Claude files the read by them (LOCAL_CLAUDE_CLIENT_ID).
+    expect(claude.callers).toEqual([{ deviceId: 'device-allowed', clientIp: '203.0.113.7' }]);
+    // The cloud fallback is never told who asked.
+    expect(standard.callers).toEqual([{ deviceId: undefined, clientIp: undefined }]);
   });
 
   it('skips both bridges — and the allowlist read — when none is selected', async () => {
