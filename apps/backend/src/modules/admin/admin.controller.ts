@@ -12,7 +12,7 @@ import { ConfigService } from '@nestjs/config';
 import { ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { AppConfig } from '../../config/configuration';
-import { HintGrantStore } from '../hints/hint-grant.store';
+import { HintGrant, HintGrantStore } from '../hints/hint-grant.store';
 import { AdminGuard } from './admin.guard';
 import { AdminService } from './admin.service';
 import { ConfigOverrideStore } from './config-override.store';
@@ -98,17 +98,33 @@ export class AdminController {
 
   // --- Hint grants (grants.json) -------------------------------------------
 
+  /** `{ deviceId: hints }`, bare numbers: the shape app versions up to 1.1 read. */
   @UseGuards(AdminGuard)
   @Get('grants')
   grants(): Promise<Record<string, number>> {
     return this.store.allGrants();
   }
 
+  /**
+   * `{ deviceId: { hints, setAt?, deliveredAt? } }`: whether each grant's last
+   * save has reached the device's installed app.
+   */
+  @UseGuards(AdminGuard)
+  @Get('grants/details')
+  grantDetails(): Promise<Record<string, HintGrant>> {
+    return this.store.grantDetails();
+  }
+
+  /**
+   * Add/replace a grant. Besides the starting balance of every (re)install, each
+   * save is sent once to the device's installed app (1.2 and later), which sets
+   * its balance to `hints` the next time it opens.
+   */
   @UseGuards(AdminGuard)
   @Put('grants')
   async upsertGrant(
     @Body() body: { deviceId?: string; hints?: number },
-  ): Promise<{ deviceId: string; hints: number }> {
+  ): Promise<{ deviceId: string; hints: number; setAt?: string }> {
     const id = this.validId(body.deviceId);
     const hints = Number(body.hints);
     if (!Number.isFinite(hints) || hints < 0) {
@@ -117,9 +133,8 @@ export class AdminController {
         code: 'INVALID_GRANT',
       });
     }
-    const value = Math.floor(hints);
-    await this.store.setGrant(id, value);
-    return { deviceId: id, hints: value };
+    const saved = await this.store.setGrant(id, hints);
+    return { deviceId: id, hints: saved.hints, setAt: saved.setAt };
   }
 
   @UseGuards(AdminGuard)

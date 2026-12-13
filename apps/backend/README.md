@@ -476,7 +476,8 @@ Returns `AnalysisResult` (vision is bypassed).
 ```
 
 The backend also serves `GET /api/config` (remote config / feature flags for
-the app), `POST /api/hints/claim` (install grant), `GET /api/engine/net`
+the app), `POST /api/hints/claim` (install grant), `GET /api/hints/grant` and
+`POST /api/hints/grant/ack` (a grant saved for the installed app), `GET /api/engine/net`
 (on-device NNUE net download), and `/api/admin/*` (admin API, gated by
 `ADMIN_SECRET`).
 

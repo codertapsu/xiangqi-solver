@@ -26,6 +26,8 @@ IP-keyed caps read `req.ip`, so a deployment behind a reverse proxy must set
 appears to come from the proxy and the whole fleet shares one bucket. `GET /api/config`,
   `GET /api/engine/net`, and the `/api/admin/*` routes skip the per-IP
   throttle (cheap, low-volume calls that must not share the analysis budget).
+  `GET /api/hints/grant` and `POST /api/hints/grant/ack` have only the per-IP
+  throttle, so checking for a grant never counts against a device's cap.
 
 ## Endpoint index
 
@@ -38,10 +40,13 @@ appears to come from the proxy and the whole fleet shares one bucket. `GET /api/
 | POST               | `/api/analysis/board`             | Engine on a provided position (vision bypassed).         |
 | GET                | `/api/config`                     | Remote config / feature flags for the app.               |
 | POST               | `/api/hints/claim`                | Install grant: starting hint balance for a device.       |
+| GET                | `/api/hints/grant`                | Hint grant saved for the installed app, if one waits.    |
+| POST               | `/api/hints/grant/ack`            | The app applied that grant save.                         |
 | GET                | `/api/engine/net`                 | On-device Pikafish NNUE net download (raw bytes).        |
 | GET                | `/api/admin/status`               | Admin identity probe (no secret).                        |
 | GET / PUT / DELETE | `/api/admin/config`               | Read / set / clear the remote-config override.           |
 | GET / PUT / DELETE | `/api/admin/grants`               | Manual hint-grant allowlist (`grants.json`).             |
+| GET                | `/api/admin/grants/details`       | Grants with their save and delivery times.               |
 | GET / PUT / DELETE | `/api/admin/installs`             | Install ledger (`installs.json`).                        |
 
 ---
@@ -537,12 +542,32 @@ rate cap on top of the global per-IP throttle.
 
 | `source`        | `hints`                              | When                                                       |
 | --------------- | ------------------------------------ | ---------------------------------------------------------- |
-| `grant`         | the granted amount                   | Device is in the manual "Hint Grants" allowlist — wins on EVERY (re)install while listed. |
+| `grant`         | the granted amount                   | Device is in the manual "Hint Grants" allowlist — wins on EVERY (re)install while listed. A grant save still waiting for the installed app counts as delivered (see below). |
 | `returning`     | `0`                                  | Device already in the install ledger (no re-grant).        |
 | `first_install` | `HINTS_FREE_ON_INSTALL` (default 10) | Brand-new device; it is recorded in the ledger.            |
 
 The ledger (`installs.json`) and allowlist (`grants.json`) live in
 `HINTS_DATA_DIR` (default `./data`) and are managed via `/api/admin/*`.
+
+**`grants.json`** maps each device to its grant, in one of two forms (keys
+starting with `_` are comments, kept when the server rewrites the file):
+
+```json
+{
+  "_note": "comped after a phone change",
+  "device-reinstall-only": 50,
+  "device-saved-for-the-app": { "hints": 60, "setAt": "2026-12-13T08:00:00.000Z" },
+  "device-it-arrived": { "hints": 30, "setAt": "2026-12-12T08:00:00.000Z", "deliveredAt": "2026-12-12T09:15:00.000Z" }
+}
+```
+
+- A **number** only sets the starting balance of a (re)install, as before.
+- An **object** is what `PUT /api/admin/grants` writes. It also sets the
+  balance of the app that is already installed (1.2 and later), once per save:
+  `setAt` names the save, and `deliveredAt` records when the device took it
+  (its install claim, or the app's acknowledgement). A save whose
+  `deliveredAt` is missing or earlier than its `setAt` is still waiting. To
+  send one by hand, write the object with `setAt` set to the current time.
 
 **curl:**
 
@@ -550,6 +575,40 @@ The ledger (`installs.json`) and allowlist (`grants.json`) live in
 curl -s -X POST http://localhost:3000/api/hints/claim \
   -H 'x-device-id: my-device-0001'
 ```
+
+---
+
+## `GET /api/hints/grant`
+
+The grant save waiting for this device's **installed** app. The app (1.2 and
+later) asks at launch and when it comes back to the foreground; when a save is
+waiting, it sets its device-local hint balance to `hints` (whatever it held),
+once per `setAt`, and then acknowledges it. Hints spent or earned afterwards
+count from there as usual. Older app versions never ask, so for them a grant
+still applies only on reinstall.
+
+**Headers:** `x-device-id` (required, 8–256 chars; else `400 INVALID_DEVICE_ID`).
+
+**Response payload (envelope-wrapped):**
+
+```json
+{ "success": true, "data": { "grant": { "hints": 60, "setAt": "2026-12-13T08:00:00.000Z" } } }
+```
+
+`grant` is `null` when nothing waits: no grant, a grant written as a bare
+number, or a save already delivered.
+
+## `POST /api/hints/grant/ack`
+
+The app applied the grant save `setAt`, so it is no longer offered.
+
+**Headers:** `x-device-id` (required, as above). **Body:** `{ "setAt": string }`
+(the save's `setAt`, ≤ 64 chars; else `400 INVALID_GRANT_ACK`).
+
+**Response payload:** `{ "acknowledged": boolean }`. `true` when `setAt` is the
+device's current save (repeating the call is harmless); `false` when the grant
+was saved again or removed meanwhile, in which case the newer save is still
+offered.
 
 ---
 
@@ -616,12 +675,18 @@ on their next launch via `GET /api/config`).
 
 ### `GET /api/admin/grants` / `PUT /api/admin/grants` / `DELETE /api/admin/grants`
 
-Manual hint-grant allowlist (`grants.json`) consumed by `/api/hints/claim`.
+Manual hint-grant allowlist (`grants.json`) consumed by `/api/hints/claim`
+and `/api/hints/grant`.
 
-- **GET** → `{ "<deviceId>": <hints>, … }`.
+- **GET** → `{ "<deviceId>": <hints>, … }` (bare numbers, whatever the file
+  holds: app versions up to 1.1 read it so).
+- **GET `/api/admin/grants/details`** → `{ "<deviceId>": { "hints", "setAt"?,
+  "deliveredAt"? }, … }`: whether each grant's last save reached the app.
 - **PUT** — body `{ "deviceId": string, "hints": number }` (`hints` ≥ 0,
-  floored to an integer; else `400 INVALID_GRANT`). Returns
-  `{ "deviceId", "hints" }`.
+  floored to an integer; else `400 INVALID_GRANT`). Every save is also sent to
+  the device's installed app (1.2 and later), which sets its balance to
+  `hints` the next time it opens, even when the amount is unchanged. Returns
+  `{ "deviceId", "hints", "setAt" }`.
 - **DELETE** — body `{ "deviceId": string }`. Returns `{ "removed": "<id>" }`.
 
 ### `GET /api/admin/installs` / `PUT /api/admin/installs` / `DELETE /api/admin/installs`

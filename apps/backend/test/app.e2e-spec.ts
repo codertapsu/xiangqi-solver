@@ -164,4 +164,32 @@ describe('Backend (e2e)', () => {
       expect(res.body.error.code).toBe('MISSING_FILE');
     });
   });
+
+  // Read-only for a device with no grant, so the data dir is left untouched.
+  describe('GET /api/hints/grant and POST /api/hints/grant/ack', () => {
+    const device = 'e2e-device-without-a-grant';
+
+    it('answers a wrapped null for a device with no grant waiting', async () => {
+      const res = await request(app.getHttpServer())
+        .get('/api/hints/grant')
+        .set('x-device-id', device)
+        .expect(200);
+      expect(res.body).toEqual({ success: true, data: { grant: null } });
+    });
+
+    it('does not acknowledge a save the device does not have', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/api/hints/grant/ack')
+        .set('x-device-id', device)
+        .send({ setAt: '2026-12-13T00:00:00.000Z' })
+        .expect(201);
+      expect(res.body).toEqual({ success: true, data: { acknowledged: false } });
+    });
+
+    it('rejects a request without a device id with the error envelope', async () => {
+      const res = await request(app.getHttpServer()).get('/api/hints/grant').expect(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('INVALID_DEVICE_ID');
+    });
+  });
 });
