@@ -71,15 +71,19 @@ async function bootstrap(): Promise<void> {
   const document = SwaggerModule.createDocument(app, swaggerConfig);
   SwaggerModule.setup('api/docs', app, document);
 
-  // Say once at boot where allowlisted devices' board reads go, so the operator
-  // can see which bridge (and tunnel URL) this process will try.
+  // Say once at boot whose board reads go where, so the operator can see which
+  // bridge (and tunnel URL) this process will try, and for whom.
   const localVision = appConfig?.ai.localVisionProvider ?? 'codex';
   if (localVision !== 'none') {
     const bridgeUrl =
       localVision === 'claude' ? appConfig?.ai.localClaudeUrl : appConfig?.ai.localCodexUrl;
+    const who =
+      appConfig?.ai.localVisionDevices === 'all'
+        ? 'every device tries'
+        : 'devices in local-codex-vision-devices.json try';
     logger.log(
-      `Local vision: devices in local-codex-vision-devices.json try ${localVision} ` +
-        `at ${bridgeUrl || 'its default URL'} first.`,
+      `Local vision: ${who} ${localVision} at ${bridgeUrl || 'its default URL'} first ` +
+        `(at most ${appConfig?.ai.localVisionMaxConcurrent ?? 4} reads at once).`,
     );
   }
 

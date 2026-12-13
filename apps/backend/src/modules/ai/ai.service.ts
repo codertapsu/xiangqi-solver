@@ -16,6 +16,7 @@ import { ApikeyFunVisionProvider } from './providers/apikeyfun.provider';
 import { LocalCodexVisionProvider } from './providers/local-codex.provider';
 import { LocalClaudeVisionProvider } from './providers/local-claude.provider';
 import { LocalCodexVisionAllowlist } from './local-codex-vision.allowlist';
+import { LocalVisionGate, LocalVisionSkipReason } from './local-vision.gate';
 
 export type AiProviderName = 'gemini' | 'openai' | 'apikeyfun' | 'mock';
 
@@ -42,11 +43,21 @@ export interface VisionExtractionOutcome {
   fallbackFrom?: string;
 }
 
-/** Display names for the local bridges, used in the user-visible fallback note. */
+/** Display names for the local bridges, used in the operator's fallback note. */
 const LOCAL_PROVIDER_LABELS: Record<string, string> = {
   'local-codex': 'Local Codex',
   'local-claude': 'Local Claude',
 };
+
+/** The operator's note when a read did not try the local bridge at all. */
+const SKIP_NOTES: Record<LocalVisionSkipReason, string> = {
+  paused: 'is paused after a recent failure',
+  busy: 'was busy with other reads',
+};
+
+function withNote(result: ExtractBoardStateResult, note: string): ExtractBoardStateResult {
+  return { ...result, warnings: [...result.warnings, note] };
+}
 
 /** Identical re-captures are common (retry taps, mode fallbacks re-reading the
  *  same screenshot) — memoizing the extraction skips a multi-second LLM call. */
@@ -81,6 +92,7 @@ export class AiService {
     // One rollout, one device list: the allowlist gates whichever local bridge
     // is selected, so it is still read from local-codex-vision-devices.json.
     private readonly localVisionAllowlist: LocalCodexVisionAllowlist,
+    private readonly localVisionGate: LocalVisionGate,
   ) {}
 
   /** Resolve the configured default provider name. */
@@ -149,15 +161,21 @@ export class AiService {
   }
 
   /**
-   * Device-aware request path used by screenshot endpoints. A device that is
-   * allowlisted (see [LocalCodexVisionAllowlist]) gets one attempt on the
-   * selected local bridge. If that attempt throws, run the normally resolved
-   * provider (currently apikeyfun) and report that provider as the one that
-   * actually produced the board.
+   * Device-aware request path used by screenshot endpoints. Who tries the
+   * selected local bridge first is AI_LOCAL_VISION_DEVICES: the devices in the
+   * allowlist (see [LocalCodexVisionAllowlist]; the default), or every device
+   * (`all`). Then [LocalVisionGate] decides whether this read tries it now: not
+   * while the bridge is paused after a failure, nor past the cap on reads in
+   * flight. If the attempt throws, run the normally resolved provider
+   * (currently apikeyfun) and report that provider as the one that actually
+   * produced the board.
+   *
+   * Only allowlisted devices (the operator's own) are told, in a warning, that
+   * their read did not come from the bridge. Everyone else just gets the board.
    *
    * The local bridges stay out of AiProviderName intentionally: clients cannot
-   * opt themselves into this rollout by posting a provider name — only the
-   * operator's allowlist can; see [LocalCodexVisionAllowlist].
+   * opt themselves in by posting a provider name. Only the operator's
+   * allowlist or AI_LOCAL_VISION_DEVICES can.
    */
   async extractBoardStateForRequest(
     input: ExtractBoardStateInput,
@@ -169,42 +187,55 @@ export class AiService {
     // Authorize only when a local bridge could actually serve the request —
     // with none selected there is nothing to gate, and the allowlist file read
     // would be pure overhead on every screenshot.
-    if (!local || !(await this.localVisionAllowlist.isAllowlisted(routing.deviceId))) {
-      return {
-        result: await this.extractVia(standard, input),
-        providerName: standard.name,
-      };
+    if (!local) return this.viaStandard(standard, input);
+    const allowlisted = await this.localVisionAllowlist.isAllowlisted(routing.deviceId);
+    if (!allowlisted && this.localVisionDevices() !== 'all') {
+      return this.viaStandard(standard, input);
+    }
+
+    const label = LOCAL_PROVIDER_LABELS[local.name] ?? local.name;
+    const admission = this.localVisionGate.admit();
+    if (!admission.admitted) {
+      const note = `${label} vision ${SKIP_NOTES[admission.reason]}; used ${standard.name} instead.`;
+      return this.viaStandard(standard, input, allowlisted ? note : undefined);
     }
 
     try {
-      return {
-        result: await this.extractVia(local, {
-          ...input,
-          timeoutMs: routing.localBudgetMs,
-          deviceId: routing.deviceId,
-          clientIp: routing.clientIp,
-        }),
-        providerName: local.name,
-      };
+      const result = await this.extractVia(local, {
+        ...input,
+        timeoutMs: routing.localBudgetMs,
+        deviceId: routing.deviceId,
+        clientIp: routing.clientIp,
+      });
+      admission.pass.answered();
+      return { result, providerName: local.name };
     } catch (err) {
+      admission.pass.failed(err);
       this.logger.warn(
         `Vision extraction via "${local.name}" failed; ` +
           `falling back to "${standard.name}": ${(err as Error).message}`,
       );
-      const label = LOCAL_PROVIDER_LABELS[local.name] ?? local.name;
-      const result = await this.extractVia(standard, input);
+      const note = `${label} vision was unavailable; used ${standard.name} instead.`;
       return {
-        result: {
-          ...result,
-          warnings: [
-            ...result.warnings,
-            `${label} vision was unavailable; used ${standard.name} instead.`,
-          ],
-        },
-        providerName: standard.name,
+        ...(await this.viaStandard(standard, input, allowlisted ? note : undefined)),
         fallbackFrom: local.name,
       };
     }
+  }
+
+  /** AI_LOCAL_VISION_DEVICES: who tries the local bridge first. */
+  private localVisionDevices(): 'allowlist' | 'all' {
+    return this.config.get<AppConfig['ai']>('app.ai')?.localVisionDevices ?? 'allowlist';
+  }
+
+  /** The normally resolved provider's read, with the operator's note when there is one. */
+  private async viaStandard(
+    standard: AiVisionProvider,
+    input: ExtractBoardStateInput,
+    note?: string,
+  ): Promise<VisionExtractionOutcome> {
+    const result = await this.extractVia(standard, input);
+    return { result: note ? withNote(result, note) : result, providerName: standard.name };
   }
 
   /** Run one concrete provider with provider-specific cache/single-flight keys. */

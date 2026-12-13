@@ -25,6 +25,10 @@ export interface AppConfig {
     /** Which local bridge an allowlisted device tries first. At most one runs:
      *  Local Codex and Local Claude are mutually exclusive by construction. */
     localVisionProvider: 'codex' | 'claude' | 'none';
+    /** Who tries that bridge first: the allowlisted devices, or every device. */
+    localVisionDevices: 'allowlist' | 'all';
+    /** Reads in flight on the bridge at once; past it, reads go to `provider`. */
+    localVisionMaxConcurrent: number;
     /** Codex HTTP bridge used for device-gated Local Codex vision. */
     localCodexUrl: string;
     localCodexToken: string;
@@ -154,6 +158,8 @@ export function configuration(): { app: AppConfig } {
       localCodexReasoningEffort: env.LOCAL_CODEX_REASONING_EFFORT,
       localCodexTimeoutMs: env.LOCAL_CODEX_TIMEOUT_MS,
       localVisionProvider: env.AI_LOCAL_VISION_PROVIDER,
+      localVisionDevices: env.AI_LOCAL_VISION_DEVICES,
+      localVisionMaxConcurrent: env.AI_LOCAL_VISION_MAX_CONCURRENT,
       localClaudeUrl: env.LOCAL_CLAUDE_URL,
       localClaudeToken: env.LOCAL_CLAUDE_TOKEN,
       localClaudeModel: env.LOCAL_CLAUDE_MODEL,

@@ -1,3 +1,4 @@
+import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AiService } from './ai.service';
 import { ImagePreprocessService } from './image-preprocess.service';
@@ -8,6 +9,7 @@ import { ApikeyFunVisionProvider } from './providers/apikeyfun.provider';
 import { LocalCodexVisionProvider } from './providers/local-codex.provider';
 import { LocalClaudeVisionProvider } from './providers/local-claude.provider';
 import { LocalCodexVisionAllowlist } from './local-codex-vision.allowlist';
+import { LocalVisionGate } from './local-vision.gate';
 import { ExtractBoardStateInput, ExtractBoardStateResult } from './ai-provider.interface';
 
 function buildConfig(ai: Record<string, unknown> = { provider: 'mock' }): ConfigService {
@@ -25,6 +27,8 @@ const unusedLocalClaudeProvider = {} as LocalClaudeVisionProvider;
 const noLocalDevices = {
   isAllowlisted: async () => false,
 } as unknown as LocalCodexVisionAllowlist;
+/** Never consulted: no local bridge runs in these tests. */
+const unusedGate = new LocalVisionGate(buildConfig());
 
 /** Mock provider stand-in that counts real extractions. */
 class CountingProvider {
@@ -64,6 +68,7 @@ describe('AiService extraction cache', () => {
       unusedLocalProvider,
       unusedLocalClaudeProvider,
       noLocalDevices,
+      unusedGate,
     );
   });
 
@@ -110,6 +115,7 @@ describe('AiService extraction cache', () => {
       unusedLocalProvider,
       unusedLocalClaudeProvider,
       noLocalDevices,
+      unusedGate,
     );
     const input: ExtractBoardStateInput = { imageBuffer: image, mimeType: 'image/png' };
     await svc.extractBoardState(input);
@@ -180,6 +186,7 @@ describe('AiService provider enforcement', () => {
       unusedLocalProvider,
       unusedLocalClaudeProvider,
       noLocalDevices,
+      unusedGate,
     );
   }
 
@@ -216,6 +223,7 @@ describe('AiService single-flight coalescing', () => {
       unusedLocalProvider,
       unusedLocalClaudeProvider,
       noLocalDevices,
+      unusedGate,
     );
     const input: ExtractBoardStateInput = {
       imageBuffer: Buffer.from('same-bytes'),
@@ -278,6 +286,7 @@ describe('AiService accuracy cascade', () => {
       unusedLocalProvider,
       unusedLocalClaudeProvider,
       noLocalDevices,
+      unusedGate,
     );
   }
   const img: ExtractBoardStateInput = { imageBuffer: Buffer.from('x'), mimeType: 'image/png' };
@@ -315,6 +324,7 @@ describe('AiService accuracy cascade', () => {
       unusedLocalProvider,
       bridge as unknown as LocalClaudeVisionProvider,
       { isAllowlisted: async () => true } as unknown as LocalCodexVisionAllowlist,
+      new LocalVisionGate(buildConfig()),
     );
 
     const outcome = await service.extractBoardStateForRequest(
@@ -375,7 +385,7 @@ describe('AiService Local Codex device routing', () => {
   /** Who a provider was told asked: the device and the address. */
   type Caller = Pick<ExtractBoardStateInput, 'deviceId' | 'clientIp'>;
 
-  function localBridge(name: string, options: { localFails?: boolean }) {
+  function localBridge(name: string, options: { localFails?: boolean; failure?: Error }) {
     return {
       name,
       calls: 0,
@@ -385,6 +395,7 @@ describe('AiService Local Codex device routing', () => {
         this.calls++;
         this.timeouts.push(input.timeoutMs);
         this.callers.push({ deviceId: input.deviceId, clientIp: input.clientIp });
+        if (options.failure) throw options.failure;
         if (options.localFails) throw new Error('bridge unavailable');
         return usable(`from ${name}`);
       },
@@ -394,7 +405,10 @@ describe('AiService Local Codex device routing', () => {
   function setup(options: {
     allowed: boolean;
     localFails?: boolean;
+    failure?: Error;
     selected?: 'codex' | 'claude' | 'none';
+    devices?: 'allowlist' | 'all';
+    maxConcurrent?: number;
   }) {
     const local = localBridge('local-codex', options);
     const claude = localBridge('local-claude', options);
@@ -417,14 +431,18 @@ describe('AiService Local Codex device routing', () => {
         return options.allowed;
       },
     };
+    const config = buildConfig({
+      provider: 'apikeyfun',
+      providerEnforce: true,
+      // Omitted entirely in most cases, so the defaults ('codex', 'allowlist')
+      // are exercised by the existing expectations rather than assumed.
+      ...(options.selected ? { localVisionProvider: options.selected } : {}),
+      ...(options.devices ? { localVisionDevices: options.devices } : {}),
+      ...(options.maxConcurrent ? { localVisionMaxConcurrent: options.maxConcurrent } : {}),
+    });
+    const gate = new LocalVisionGate(config);
     const service = new AiService(
-      buildConfig({
-        provider: 'apikeyfun',
-        providerEnforce: true,
-        // Omitted entirely in most cases, so the default ('codex') is exercised
-        // by the existing expectations rather than assumed.
-        ...(options.selected ? { localVisionProvider: options.selected } : {}),
-      }),
+      config,
       identityPreprocess,
       {} as MockVisionProvider,
       {} as GeminiVisionProvider,
@@ -433,8 +451,9 @@ describe('AiService Local Codex device routing', () => {
       local as unknown as LocalCodexVisionProvider,
       claude as unknown as LocalClaudeVisionProvider,
       allowlist as unknown as LocalCodexVisionAllowlist,
+      gate,
     );
-    return { service, local, claude, standard, allowlist };
+    return { service, local, claude, standard, allowlist, gate };
   }
 
   const input: ExtractBoardStateInput = {
@@ -572,5 +591,179 @@ describe('AiService Local Codex device routing', () => {
     expect(outcome.providerName).toBe('apikeyfun');
     expect(outcome.fallbackFrom).toBeUndefined();
     expect(allowlist.seen).toEqual([]);
+  });
+
+  describe('with AI_LOCAL_VISION_DEVICES=all', () => {
+    const image = (name: string): ExtractBoardStateInput => ({
+      imageBuffer: Buffer.from(name),
+      mimeType: 'image/png',
+    });
+
+    it('reads every device on the bridge, not only the allowlisted ones', async () => {
+      const { service, claude, standard } = setup({
+        allowed: false,
+        selected: 'claude',
+        devices: 'all',
+      });
+      const outcome = await service.extractBoardStateForRequest(input, undefined, {
+        deviceId: 'device-anyone',
+        clientIp: '203.0.113.9',
+      });
+
+      expect(claude.calls).toBe(1);
+      expect(claude.callers).toEqual([{ deviceId: 'device-anyone', clientIp: '203.0.113.9' }]);
+      expect(standard.calls).toBe(0);
+      expect(outcome.providerName).toBe('local-claude');
+    });
+
+    it('falls back without a note for a device that is not the operator’s', async () => {
+      const { service, claude, standard } = setup({
+        allowed: false,
+        selected: 'claude',
+        devices: 'all',
+        localFails: true,
+      });
+      const outcome = await service.extractBoardStateForRequest(input, undefined, {
+        deviceId: 'device-anyone',
+      });
+
+      expect(claude.calls).toBe(1);
+      expect(standard.calls).toBe(1);
+      expect(outcome.providerName).toBe('apikeyfun');
+      expect(outcome.fallbackFrom).toBe('local-claude');
+      // The user gets a board; which provider read it is not theirs to puzzle over.
+      expect(outcome.result.warnings).toEqual(['from standard']);
+    });
+
+    it('still tells an allowlisted device that the bridge failed', async () => {
+      const { service, standard } = setup({
+        allowed: true,
+        selected: 'claude',
+        devices: 'all',
+        localFails: true,
+      });
+      const outcome = await service.extractBoardStateForRequest(input, undefined, {
+        deviceId: 'device-allowed',
+      });
+
+      expect(standard.calls).toBe(1);
+      expect(outcome.result.warnings).toContain(
+        'Local Claude vision was unavailable; used apikeyfun instead.',
+      );
+    });
+
+    it('stops trying a bridge that just failed, then tries it again after the pause', async () => {
+      jest.useFakeTimers({ now: new Date('2026-12-13T05:00:00Z') });
+      try {
+        const options = { allowed: false, selected: 'claude' as const, devices: 'all' as const };
+        const failing = { ...options, localFails: true };
+        const { service, claude, standard } = setup(failing);
+
+        await service.extractBoardStateForRequest(image('first'), undefined, {
+          deviceId: 'device-one',
+        });
+        // Paused: the next reads go straight to the cloud, with no attempt first.
+        const skipped = await service.extractBoardStateForRequest(image('second'), undefined, {
+          deviceId: 'device-two',
+        });
+        expect(claude.calls).toBe(1);
+        expect(standard.calls).toBe(2);
+        expect(skipped.providerName).toBe('apikeyfun');
+        expect(skipped.fallbackFrom).toBeUndefined();
+        expect(skipped.result.warnings).toEqual(['from standard']);
+
+        // After the pause one read finds the bridge back, and reads use it again.
+        jest.advanceTimersByTime(60_000);
+        failing.localFails = false;
+        const back = await service.extractBoardStateForRequest(image('third'), undefined, {
+          deviceId: 'device-three',
+        });
+        expect(back.providerName).toBe('local-claude');
+        const after = await service.extractBoardStateForRequest(image('fourth'), undefined, {
+          deviceId: 'device-four',
+        });
+        expect(after.providerName).toBe('local-claude');
+        expect(claude.calls).toBe(3);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('notes a paused bridge to an allowlisted device only', async () => {
+      const { service, gate } = setup({ allowed: true, selected: 'claude', devices: 'all' });
+      const admission = gate.admit();
+      if (!admission.admitted) throw new Error('expected the first read to be admitted');
+      admission.pass.failed(new Error('tunnel offline'));
+
+      const outcome = await service.extractBoardStateForRequest(input, undefined, {
+        deviceId: 'device-allowed',
+      });
+      expect(outcome.providerName).toBe('apikeyfun');
+      expect(outcome.result.warnings).toContain(
+        'Local Claude vision is paused after a recent failure; used apikeyfun instead.',
+      );
+    });
+
+    it('keeps the bridge for the next read when only the screenshot failed', async () => {
+      const failure = new ServiceUnavailableException({
+        message: 'not a board',
+        code: 'VISION_INVALID_RESPONSE',
+      });
+      const options = {
+        allowed: false,
+        selected: 'claude' as const,
+        devices: 'all' as const,
+        failure: failure as Error | undefined,
+      };
+      const { service, claude } = setup(options);
+
+      await service.extractBoardStateForRequest(image('blurry'), undefined, {
+        deviceId: 'device-one',
+      });
+      options.failure = undefined;
+      const next = await service.extractBoardStateForRequest(image('sharp'), undefined, {
+        deviceId: 'device-two',
+      });
+
+      expect(claude.calls).toBe(2);
+      expect(next.providerName).toBe('local-claude');
+    });
+
+    it('sends reads past AI_LOCAL_VISION_MAX_CONCURRENT straight to the cloud', async () => {
+      const { service, claude, standard, gate } = setup({
+        allowed: false,
+        selected: 'claude',
+        devices: 'all',
+        maxConcurrent: 1,
+      });
+      const running = gate.admit();
+      if (!running.admitted) throw new Error('expected the first read to be admitted');
+
+      const outcome = await service.extractBoardStateForRequest(input, undefined, {
+        deviceId: 'device-two',
+      });
+      expect(claude.calls).toBe(0);
+      expect(standard.calls).toBe(1);
+      expect(outcome.result.warnings).toEqual(['from standard']);
+
+      running.pass.answered();
+      const next = await service.extractBoardStateForRequest(
+        { imageBuffer: Buffer.from('later'), mimeType: 'image/png' },
+        undefined,
+        { deviceId: 'device-three' },
+      );
+      expect(next.providerName).toBe('local-claude');
+    });
+  });
+
+  it('keeps the allowlist as the gate by default', async () => {
+    const { service, claude, standard } = setup({ allowed: false, selected: 'claude' });
+    const outcome = await service.extractBoardStateForRequest(input, undefined, {
+      deviceId: 'device-anyone',
+    });
+
+    expect(claude.calls).toBe(0);
+    expect(standard.calls).toBe(1);
+    expect(outcome.providerName).toBe('apikeyfun');
   });
 });

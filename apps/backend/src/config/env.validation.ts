@@ -87,6 +87,12 @@ export const envSchema = z.object({
   // than a pair of flags that could contradict each other. `none` keeps every
   // device on AI_PROVIDER while leaving the bridge settings in place.
   AI_LOCAL_VISION_PROVIDER: z.enum(['codex', 'claude', 'none']).default('codex'),
+  // Who tries that bridge first: `allowlist`, the devices in
+  // local-codex-vision-devices.json, or `all`, every device. Either way a read
+  // skips the bridge while it is paused after a failure, and past
+  // AI_LOCAL_VISION_MAX_CONCURRENT reads in flight (see LocalVisionGate).
+  AI_LOCAL_VISION_DEVICES: z.enum(['allowlist', 'all']).default('allowlist'),
+  AI_LOCAL_VISION_MAX_CONCURRENT: intFromEnv(4, 1, 64),
   // Device-gated Local Claude: Mother Claude's Claude API (POST /v1/messages on
   // its HTTP API server). A blank model uses the server's default model; a
   // blank effort leaves output_config out. The default URL is the server's

@@ -71,8 +71,9 @@ export class AnalysisController {
     name: 'x-device-id',
     required: false,
     description:
-      'Stable device ID. Devices listed in local-codex-vision-devices.json are read by ' +
-      'the local vision bridge first (AI_LOCAL_VISION_PROVIDER).',
+      'Stable device ID. Devices listed in local-codex-vision-devices.json (every device ' +
+      'with AI_LOCAL_VISION_DEVICES=all) are read by the local vision bridge first ' +
+      '(AI_LOCAL_VISION_PROVIDER).',
   })
   @UseInterceptors(FileInterceptor('screenshot'))
   async analyzeScreenshot(
@@ -125,8 +126,9 @@ export class AnalysisController {
     name: 'x-device-id',
     required: false,
     description:
-      'Stable device ID. Devices listed in local-codex-vision-devices.json are read by ' +
-      'the local vision bridge first (AI_LOCAL_VISION_PROVIDER).',
+      'Stable device ID. Devices listed in local-codex-vision-devices.json (every device ' +
+      'with AI_LOCAL_VISION_DEVICES=all) are read by the local vision bridge first ' +
+      '(AI_LOCAL_VISION_PROVIDER).',
   })
   @UseInterceptors(FileInterceptor('screenshot'))
   async analyzeScreenshotStream(
@@ -209,8 +211,9 @@ export class AnalysisController {
     name: 'x-device-id',
     required: false,
     description:
-      'Stable device ID. Devices listed in local-codex-vision-devices.json are read by ' +
-      'the local vision bridge first (AI_LOCAL_VISION_PROVIDER).',
+      'Stable device ID. Devices listed in local-codex-vision-devices.json (every device ' +
+      'with AI_LOCAL_VISION_DEVICES=all) are read by the local vision bridge first ' +
+      '(AI_LOCAL_VISION_PROVIDER).',
   })
   @UseInterceptors(FileInterceptor('screenshot'))
   async extractScreenshot(

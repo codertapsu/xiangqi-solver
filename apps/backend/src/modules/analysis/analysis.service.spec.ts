@@ -10,6 +10,7 @@ import { ApikeyFunVisionProvider } from '../ai/providers/apikeyfun.provider';
 import { LocalCodexVisionProvider } from '../ai/providers/local-codex.provider';
 import { LocalClaudeVisionProvider } from '../ai/providers/local-claude.provider';
 import { LocalCodexVisionAllowlist } from '../ai/local-codex-vision.allowlist';
+import { LocalVisionGate } from '../ai/local-vision.gate';
 import { ErrorLogService } from '../logging/error-log.service';
 import { EngineService } from '../engine/engine.service';
 import { MockEngineService } from '../engine/mock-engine.service';
@@ -64,6 +65,7 @@ describe('AnalysisService', () => {
       {} as LocalCodexVisionProvider,
       {} as LocalClaudeVisionProvider,
       { isAllowlisted: async () => false } as unknown as LocalCodexVisionAllowlist,
+      new LocalVisionGate(config),
     );
     const engineService = new EngineService(
       config,

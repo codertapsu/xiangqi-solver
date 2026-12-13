@@ -75,8 +75,10 @@ Every variable has a safe mock default (see `.env.example`).
 | `LOCAL_CODEX_MODEL`                | _(empty)_                      | Model override; empty inherits the bridge default                           |
 | `LOCAL_CODEX_REASONING_EFFORT`     | _(empty)_                      | Reasoning override; empty inherits the bridge default                       |
 | `LOCAL_CODEX_TIMEOUT_MS`           | `620000`                       | Local Codex request deadline                                                |
-| `AI_LOCAL_VISION_PROVIDER`         | `codex`                        | Which local bridge allowlisted devices use: `codex` \| `claude` \| `none`    |
-| `LOCAL_CLAUDE_URL`                 | `http://127.0.0.1:5612`        | Mother Claude HTTP API server; its Claude API (`/v1/messages`) serves allowlisted devices |
+| `AI_LOCAL_VISION_PROVIDER`         | `codex`                        | Which local bridge is tried first: `codex` \| `claude` \| `none`            |
+| `AI_LOCAL_VISION_DEVICES`          | `allowlist`                    | Who tries it first: `allowlist` (devices in `local-codex-vision-devices.json`) \| `all` |
+| `AI_LOCAL_VISION_MAX_CONCURRENT`   | `4`                            | Local reads in flight at once; past it, reads go to `AI_PROVIDER`           |
+| `LOCAL_CLAUDE_URL`                 | `http://127.0.0.1:5612`        | Mother Claude HTTP API server; its Claude API (`/v1/messages`) serves the local reads |
 | `LOCAL_CLAUDE_TOKEN`               | _(empty)_                      | Bearer token: the server's key (or a Mother Claude token); needed through a tunnel |
 | `LOCAL_CLAUDE_MODEL`               | _(empty)_                      | Model or alias (`opus`, `sonnet`, `haiku`); empty uses the server's default model |
 | `LOCAL_CLAUDE_EFFORT`              | _(empty)_                      | `output_config.effort`; empty leaves it out                                 |
@@ -111,12 +113,14 @@ Every variable has a safe mock default (see `.env.example`).
 ### Device-gated local vision
 
 Screenshot and extraction requests whose `x-device-id` is listed in
-`<HINTS_DATA_DIR>/local-codex-vision-devices.json` try a **local bridge** first.
-Every other device continues through the normal `AI_PROVIDER` selection. If the
-local bridge is offline, times out, returns an error, or returns a response that
-cannot be parsed as a board, the request automatically falls back to that normal
-provider (currently `apikeyfun` in production), and the result carries a warning
-saying so.
+`<HINTS_DATA_DIR>/local-codex-vision-devices.json` try a **local bridge** first,
+and with `AI_LOCAL_VISION_DEVICES=all` every request does (see
+[Serving every device](#serving-every-device)). The rest continue through the
+normal `AI_PROVIDER` selection. If the local bridge is offline, times out,
+returns an error, or returns a response that cannot be parsed as a board, the
+request automatically falls back to that normal provider (currently `apikeyfun`
+in production). For an allowlisted device the result carries a warning saying
+so; everyone else just gets the board.
 
 The allowlist is the whole gate, so the app needs no special build: every
 version already sends `x-device-id`. The file is re-read when it changes (no
@@ -124,6 +128,40 @@ restart), and `data/` is not part of the release rsync, so create it on each
 server by hand. A device ID is not a secret — it travels in a request header,
 and Settings can show it when the remote `ui.deviceId` flag is on — so list only
 your own devices.
+
+#### Serving every device
+
+`AI_LOCAL_VISION_DEVICES=all` sends every device's reads to the bridge first,
+not only the allowlisted ones. The bridge is then one computer serving all
+users, so `LocalVisionGate` decides per read whether to try it at all:
+
+- **Paused after a failure.** When a read fails because of the bridge (offline
+  tunnel, refused key, signed out, a usage limit, a tunnel's error page), reads
+  go straight to `AI_PROVIDER` for 60 s, then **one** read tries the bridge
+  again while the others keep going to the cloud. Timeouts, and a turn's own
+  `400` (no `error.code`), pause it only three in a row: one slow read is
+  usually a cold start (a device's first read of the day starts a Claude Code
+  process, which can take longer than the 40 s the JSON endpoints allow), and
+  one refused request usually one image the API can't process, while several
+  in a row mean the bridge can't keep up or every read fails the same way. An
+  answer resumes the bridge; another failure pauses it for twice as long, up to
+  5 minutes. So a bridge that is switched off costs one quick failed attempt
+  per pause, not one per user, and a bridge that comes back is used again
+  within minutes. A failure that is about the read rather than the bridge (an
+  answer that is not a board, a refusal, a cut-short answer, a read waiting
+  behind the same device's previous one, a device's conversation still busy)
+  doesn't count: the bridge answered.
+- **Capped.** At most `AI_LOCAL_VISION_MAX_CONCURRENT` reads (default 4) are on
+  the bridge at once. A read past the cap goes to `AI_PROVIDER` at once instead
+  of queueing. Each read in flight holds a Claude Code process on the bridge's
+  computer, and all of them spend the same Claude plan. Mother Claude's own
+  limit of 8 open conversations is a soft one: it opens more rather than
+  refusing a read.
+
+The pause is kept in memory: a restart assumes the bridge is up. Allowlisted
+devices are still told, in a warning, when their read skipped the bridge or fell
+back. With the default `allowlist`, the gate applies to the allowlisted devices'
+reads in the same way.
 
 #### Slow local reads and the app's 60-second limit
 
@@ -208,8 +246,8 @@ and the HTTP API page lists each device's day as a client.
   folder.
 - A read without a device ID goes to `…/anonymous/…` without
   `x-conversation-id`, so it is a conversation of its own: strangers are never
-  merged. In practice every local read has one, since only allowlisted devices
-  get here.
+  merged. The app sends one; with `AI_LOCAL_VISION_DEVICES=all`, a request
+  without one (an app too old to send it) gets here too.
 - A read on an override model is a one-off conversation too: it is a second
   opinion on the same image (the accuracy cascade's re-read), which must not see
   the first read's answer. The cascade does not run on local bridges today.
@@ -247,10 +285,12 @@ or wrong key (`api_key_required`, `invalid_api_key`,
 operator problem, rather than as a model failure. An answer cut short
 (`stop_reason: "max_tokens"`) is `VISION_OUTPUT_TRUNCATED` (raise
 `LOCAL_CLAUDE_MAX_TOKENS`), and a refusal is `VISION_API_ERROR`. Every failure
-falls back to `AI_PROVIDER`. `LOCAL_CLAUDE_TIMEOUT_MS` is the backstop and
-defaults to three minutes, far shorter than the Codex deadline, because a vision
-turn should take seconds and failing fast is what lets the cloud fallback answer
-while the user is still waiting.
+falls back to `AI_PROVIDER`, and one caused by the bridge rather than the read
+can pause it (see [Serving every device](#serving-every-device)).
+`LOCAL_CLAUDE_TIMEOUT_MS` is the backstop and defaults to three minutes, far
+shorter than the Codex deadline, because a vision turn should take seconds and
+failing fast is what lets the cloud fallback answer while the user is still
+waiting.
 
 **Access.** From the computer running Mother Claude, the loopback port needs
 nothing unless the server was started with a key. Through a tunnel such as
