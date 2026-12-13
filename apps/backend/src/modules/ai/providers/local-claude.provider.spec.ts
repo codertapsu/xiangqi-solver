@@ -1,8 +1,12 @@
 import { HttpException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { promises as fs } from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { ErrorLogService } from '../../logging/error-log.service';
 import { ExtractBoardStateInput } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { isReadFailure } from '../local-vision.gate';
 import { LOCAL_CLAUDE_SYSTEM_PROMPT, LocalClaudeVisionProvider } from './local-claude.provider';
 
 const VALID_BOARD = JSON.stringify({
@@ -48,23 +52,26 @@ const ENDPOINT = `${BASE}/v1/messages`;
 const CONV_A = '0b0c5c1e-1f4a-4c55-9a3e-6a2f1c0d9e11';
 const CONV_B = '7d3f2a90-52c4-4e1b-8f6d-0c9a1b2e3f44';
 
-function configWith(ai: Record<string, unknown> = {}): ConfigService {
+/** The provider's config; `dataDir` keeps its unanswered marks on disk (else in memory). */
+function configWith(ai: Record<string, unknown> = {}, dataDir?: string): ConfigService {
   return {
     get: (key: string) =>
-      key === 'app.ai'
-        ? {
-            localClaudeUrl: BASE,
-            localClaudeToken: '',
-            localClaudeModel: 'opus',
-            localClaudeEffort: '',
-            localClaudeMaxTokens: 16_384,
-            localClaudeClientId: 'xiangqi-solver/{deviceId}/{date}',
-            localClaudeTimeZone: 'Asia/Ho_Chi_Minh',
-            localClaudeReadsPerConversation: 20,
-            localClaudeTimeoutMs: 180_000,
-            ...ai,
-          }
-        : undefined,
+      key === 'app.hints'
+        ? dataDir && { dataDir }
+        : key === 'app.ai'
+          ? {
+              localClaudeUrl: BASE,
+              localClaudeToken: '',
+              localClaudeModel: 'opus',
+              localClaudeEffort: '',
+              localClaudeMaxTokens: 16_384,
+              localClaudeClientId: 'xiangqi-solver/{deviceId}/{date}',
+              localClaudeTimeZone: 'Asia/Ho_Chi_Minh',
+              localClaudeReadsPerConversation: 20,
+              localClaudeTimeoutMs: 180_000,
+              ...ai,
+            }
+          : undefined,
   } as unknown as ConfigService;
 }
 
@@ -98,7 +105,6 @@ function message(
   );
 }
 
-/** The Claude API's error envelope, with Mother Claude's own `code` when given. */
 /** Mother Claude's answer to `DELETE /v1/conversations/{id}`. */
 function deleted(id: string): Response {
   return new Response(JSON.stringify({ id, type: 'conversation_deleted' }), {
@@ -107,6 +113,26 @@ function deleted(id: string): Response {
   });
 }
 
+/** Mother Claude's answer to `GET /v1/conversations`: the folder's, newest first. */
+function listed(...ids: string[]): Response {
+  return new Response(
+    JSON.stringify({
+      data: ids.map((id) => ({
+        id,
+        type: 'conversation',
+        updated_at: '2026-11-18T04:59:00Z',
+        message_count: 2,
+        status: 'idle',
+      })),
+      has_more: false,
+      first_id: ids[0] ?? null,
+      last_id: ids[ids.length - 1] ?? null,
+    }),
+    { status: 200, headers: { 'content-type': 'application/json', 'request-id': 'req_list' } },
+  );
+}
+
+/** The Claude API's error envelope, with Mother Claude's own `code` when given. */
 function apiError(status: number, type: string, text: string, code?: string): Response {
   return new Response(
     JSON.stringify({
@@ -434,36 +460,19 @@ describe('LocalClaudeVisionProvider', () => {
       expect(bodyOf(calls[0]).model).toBe('sonnet');
     });
 
-    it('reads in a one-off conversation when the latest one is busy (409)', async () => {
+    it('leaves a read whose conversation is busy (409) to the cloud, sending it once', async () => {
       const calls = scriptFetch([
         apiError(409, 'conflict_error', 'This conversation is answering another request.'),
-        message({ conversationId: CONV_B }),
-        message({ conversationId: CONV_A }),
       ]);
-      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
-
-      const busy = await provider.extractBoardState(input);
-      await provider.extractBoardState(input);
-
-      expect(busy.boardDetected).toBe(true);
-      // The next read goes back to the folder's latest conversation.
-      expect(calls.map((c) => headersOf(c)['x-conversation-id'])).toEqual([
-        'latest',
-        undefined,
-        'latest',
-      ]);
-      expect(calls.every((c) => headersOf(c)['x-client-id'] === TODAY_FOLDER)).toBe(true);
-      expect(loggerWarnSpy).toHaveBeenCalledWith(expect.stringContaining('HTTP 409'));
-    });
-
-    it('sends a busy read once more, and only once', async () => {
-      const calls = scriptFetch([apiError(409, 'conflict_error', 'Busy.')]);
       const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
 
       const err = await provider.extractBoardState(input).catch((e: unknown) => e);
 
       expect(codeOf(err)).toBe('VISION_API_ERROR');
-      expect(calls.map((c) => headersOf(c)['x-conversation-id'])).toEqual(['latest', undefined]);
+      // About this device's conversation, not the server: it must not pause the bridge.
+      expect(isReadFailure(err)).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(loggerWarnSpy).toHaveBeenCalledWith(expect.stringContaining('HTTP 409'));
     });
 
     it('never sends a one-off read twice, even on a 409', async () => {
@@ -538,6 +547,8 @@ describe('LocalClaudeVisionProvider', () => {
         .catch((e: unknown) => e);
 
       expect(codeOf(err)).toBe('VISION_TIMEOUT');
+      // About this device's queue, not the server: it must not pause the bridge.
+      expect(isReadFailure(err)).toBe(true);
       expect(calls).toHaveLength(1);
       expect(logMock).toHaveBeenCalledWith(
         'local-claude',
@@ -552,6 +563,7 @@ describe('LocalClaudeVisionProvider', () => {
   describe('starting fresh', () => {
     const FORGET_A = `DELETE ${BASE}/v1/conversations/${CONV_A}`;
     const FORGET_B = `DELETE ${BASE}/v1/conversations/${CONV_B}`;
+    const LIST = `GET ${BASE}/v1/conversations?limit=1`;
     const READ = `POST ${ENDPOINT}`;
     const sent = (calls: Call[]): string[] => calls.map((c) => `${c.options.method} ${c.url}`);
 
@@ -705,6 +717,335 @@ describe('LocalClaudeVisionProvider', () => {
 
       expect(sent(calls)).toEqual([READ, READ, READ, READ, FORGET_A, READ]);
     });
+
+    describe('after a read that ended without an answer', () => {
+      const timedOut = (): Error =>
+        Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+
+      it("forgets the conversation of a read that timed out before the folder's next read", async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          timedOut(),
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(
+          configWith({ localClaudeToken: 'secret-token' }),
+          errorLog,
+        );
+
+        await provider.extractBoardState(input);
+        const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input);
+
+        expect(codeOf(err)).toBe('VISION_TIMEOUT');
+        // Once: the fresh conversation goes on as usual.
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ, READ]);
+        expect(headersOf(calls[2])['x-client-id']).toBe(TODAY_FOLDER);
+        expect(headersOf(calls[2]).authorization).toBe('Bearer secret-token');
+        expect(headersOf(calls[3])['x-conversation-id']).toBe('latest');
+        expect(loggerLogSpy).toHaveBeenCalledWith(
+          expect.stringContaining(`${CONV_A} ended a read without an answer`),
+        );
+      });
+
+      // A turn's own errors carry no error.code, whatever their status.
+      it.each([
+        [
+          'an image the API cannot process (400)',
+          apiError(400, 'invalid_request_error', 'Could not process image.'),
+        ],
+        [
+          'Claude Code signed out mid-turn (401)',
+          apiError(401, 'authentication_error', 'Claude Code on this computer is not signed in.'),
+        ],
+        ['a billing error (402)', apiError(402, 'billing_error', 'Billing.')],
+        ['the plan limit (429)', apiError(429, 'rate_limit_error', "You've hit your limit.")],
+        ['a server error (500)', apiError(500, 'api_error', 'The turn failed.')],
+        [
+          "Mother Claude's own deadline (504)",
+          apiError(504, 'timeout_error', 'Claude Code did not finish the answer in time.'),
+        ],
+        ['an overloaded model (529)', apiError(529, 'overloaded_error', 'Overloaded.')],
+      ])('forgets the conversation after %s', async (_case, failure) => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          failure,
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input).catch(() => undefined);
+        await provider.extractBoardState(input);
+
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ]);
+      });
+
+      it("asks for the folder's newest conversation when no answer named one (a restart)", async () => {
+        // Error answers never name their conversation, and this process saw none.
+        const calls = scriptFetch([
+          apiError(500, 'api_error', 'The turn failed.'),
+          listed(CONV_B),
+          deleted(CONV_B),
+          message({ conversationId: CONV_A }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(
+          configWith({ localClaudeToken: 'secret-token' }),
+          errorLog,
+        );
+
+        await provider.extractBoardState(input).catch(() => undefined);
+        await provider.extractBoardState(input);
+
+        expect(sent(calls)).toEqual([READ, LIST, FORGET_B, READ]);
+        // Mother Claude lists only the caller's own: same folder, same key.
+        expect(headersOf(calls[1])['x-client-id']).toBe(TODAY_FOLDER);
+        expect(headersOf(calls[1]).authorization).toBe('Bearer secret-token');
+      });
+
+      it('forgets nothing when the folder lists none: a failed first read is forgotten by Mother Claude', async () => {
+        const calls = scriptFetch([timedOut(), listed(), message({ conversationId: CONV_A })]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input).catch(() => undefined);
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input);
+
+        // Asked once; the reads after it go on in the new conversation.
+        expect(sent(calls)).toEqual([READ, LIST, READ, READ]);
+      });
+
+      it('goes ahead when the folder cannot be listed, and forgets the conversation the read goes on in', async () => {
+        const calls = scriptFetch([
+          timedOut(),
+          Object.assign(new Error('fetch failed'), {
+            cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+          }),
+          message({ conversationId: CONV_A }),
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input).catch(() => undefined);
+        const second = await provider.extractBoardState(input);
+        await provider.extractBoardState(input);
+
+        expect(second.boardDetected).toBe(true);
+        expect(sent(calls)).toEqual([READ, LIST, READ, FORGET_A, READ]);
+        expect(loggerWarnSpy).toHaveBeenCalledWith(expect.stringContaining('could not list'));
+      });
+
+      it("takes Mother Claude's 404 on the delete as already forgotten", async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          timedOut(),
+          apiError(404, 'not_found_error', `conversation: ${CONV_A}`),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        for (let read = 0; read < 4; read += 1) {
+          await provider.extractBoardState(input).catch(() => undefined);
+        }
+
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ, READ]);
+      });
+
+      it("tries the delete again after a tunnel's own 404 page", async () => {
+        const offline = new Response(
+          '<!DOCTYPE html><html><body>The endpoint is offline. ERR_NGROK_3200</body></html>',
+          { status: 404, headers: { 'content-type': 'text/html' } },
+        );
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          timedOut(),
+          offline,
+          offline,
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        for (let read = 0; read < 4; read += 1) {
+          await provider.extractBoardState(input).catch(() => undefined);
+        }
+
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ, FORGET_A, READ]);
+      });
+
+      // Mother Claude's own refusals carry error.code and come before any turn.
+      it.each([
+        [
+          'a missing key (401)',
+          apiError(
+            401,
+            'authentication_error',
+            'This server takes requests with its key.',
+            'api_key_required',
+          ),
+        ],
+        [
+          'its failed-auth block (429)',
+          apiError(429, 'rate_limit_error', 'Too many failed attempts.', 'rate_limited'),
+        ],
+        [
+          'not being started (503)',
+          apiError(503, 'api_error', 'The HTTP API has not been started.', 'bridge_not_started'),
+        ],
+        [
+          'an unreachable server',
+          Object.assign(new Error('fetch failed'), {
+            cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+          }),
+        ],
+        [
+          "a tunnel's error page",
+          new Response('<html><body>ERR_NGROK_3200</body></html>', {
+            status: 404,
+            headers: { 'content-type': 'text/html' },
+          }),
+        ],
+        ['an answer that is not a board', message({ text: 'I cannot see a board here.' })],
+      ])(
+        'goes on in the conversation after %s: no turn is left unanswered',
+        async (_case, outcome) => {
+          const calls = scriptFetch([
+            message({ conversationId: CONV_A }),
+            outcome,
+            message({ conversationId: CONV_A }),
+          ]);
+          const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+          await provider.extractBoardState(input);
+          await provider.extractBoardState(input).catch(() => undefined);
+          await provider.extractBoardState(input);
+
+          expect(sent(calls)).toEqual([READ, READ, READ]);
+        },
+      );
+
+      it('leaves the read to the cloud while the conversation is still stopping, and tries again', async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          timedOut(),
+          apiError(409, 'conflict_error', 'This conversation is answering a request.'),
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input).catch(() => undefined);
+        const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+        const next = await provider.extractBoardState(input);
+
+        expect(codeOf(err)).toBe('VISION_API_ERROR');
+        expect(isReadFailure(err)).toBe(true);
+        expect(next.boardDetected).toBe(true);
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, FORGET_A, READ]);
+      });
+
+      it('goes ahead in the conversation when it cannot be forgotten, and tries again at the next read', async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          apiError(500, 'api_error', 'The turn failed.'),
+          apiError(500, 'api_error', 'Could not delete.'),
+          message({ conversationId: CONV_A }),
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input).catch(() => undefined);
+        const third = await provider.extractBoardState(input);
+        await provider.extractBoardState(input);
+
+        expect(third.boardDetected).toBe(true);
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ, FORGET_A, READ]);
+        expect(loggerWarnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('again at the next read'),
+        );
+      });
+
+      describe('across a restart', () => {
+        let dir: string;
+        beforeEach(async () => {
+          dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xq-provider-'));
+        });
+        afterEach(async () => {
+          await fs.rm(dir, { recursive: true, force: true });
+        });
+        const restarted = (): LocalClaudeVisionProvider =>
+          new LocalClaudeVisionProvider(configWith({}, dir), errorLog);
+
+        it('still forgets the conversation before the next read, once', async () => {
+          const calls = scriptFetch([
+            message({ conversationId: CONV_A }),
+            timedOut(),
+            deleted(CONV_A),
+            message({ conversationId: CONV_B }),
+          ]);
+          const before = restarted();
+          await before.extractBoardState(input);
+          await before.extractBoardState(input).catch(() => undefined);
+          await before.onModuleDestroy();
+
+          // Kept by the folder's hash: the file never names the device.
+          const kept = await fs.readFile(path.join(dir, 'local-claude-unanswered.json'), 'utf8');
+          expect(kept).toContain(CONV_A);
+          expect(kept).not.toContain(DEVICE_FOLDER);
+
+          const after = restarted();
+          await after.extractBoardState(input);
+          await after.onModuleDestroy();
+          // Forgotten: another restart leaves the fresh conversation alone.
+          const again = restarted();
+          await again.extractBoardState(input);
+          await again.onModuleDestroy();
+
+          expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ, READ]);
+        });
+
+        it("lists the folder when the failed read's conversation was never named", async () => {
+          const calls = scriptFetch([
+            apiError(500, 'api_error', 'The turn failed.'),
+            listed(CONV_B),
+            deleted(CONV_B),
+            message({ conversationId: CONV_A }),
+          ]);
+          const before = restarted();
+          await before.extractBoardState(input).catch(() => undefined);
+          await before.onModuleDestroy();
+
+          const after = restarted();
+          await after.extractBoardState(input);
+          await after.onModuleDestroy();
+
+          expect(sent(calls)).toEqual([READ, LIST, FORGET_B, READ]);
+        });
+      });
+
+      it('forgets a conversation that was busy (409) before the next read', async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          apiError(409, 'conflict_error', 'This conversation is answering another request.'),
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input).catch(() => undefined);
+        await provider.extractBoardState(input);
+
+        expect(sent(calls)).toEqual([READ, READ, FORGET_A, READ]);
+      });
+    });
   });
 
   describe('the answer', () => {
@@ -763,6 +1104,8 @@ describe('LocalClaudeVisionProvider', () => {
       const err = await provider.extractBoardState(input).catch((e: unknown) => e);
 
       expect(codeOf(err)).toBe('VISION_API_ERROR');
+      // The server answered: a refusal is about this screenshot.
+      expect(isReadFailure(err)).toBe(true);
       expect(logMock).toHaveBeenCalledWith(
         'local-claude',
         expect.objectContaining({ stopReason: 'refusal' }),
@@ -864,6 +1207,23 @@ describe('LocalClaudeVisionProvider', () => {
         );
       },
     );
+
+    it.each([
+      // Claude Code's own request refused: one image the API can't process, or
+      // a setting every read fails on. The gate pauses only after a few in a row.
+      ["a turn's own 400", undefined, 'unsure'],
+      // Mother Claude's own refusal, the same for every read: about the bridge.
+      ["Mother Claude's own 400", 'unsupported_media_type', undefined],
+    ])('marks how sure %s is to be about the bridge', async (_case, code, scope) => {
+      scriptFetch([apiError(400, 'invalid_request_error', 'Could not process image.', code)]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      const err = await provider.extractBoardState(input).catch((e: unknown) => e);
+
+      expect(codeOf(err)).toBe('VISION_API_ERROR');
+      expect(isReadFailure(err)).toBe(false);
+      expect(((err as HttpException).getResponse() as { scope?: string }).scope).toBe(scope);
+    });
 
     it('surfaces a Mother Claude too old for `latest` (400) as an API error', async () => {
       const refusal = 'x-conversation-id: "latest" is not a conversation id.';

@@ -241,9 +241,9 @@ and the HTTP API page lists each device's day as a client.
   deadline, in time for the cloud fallback.
 - A conversation still answering a request this backend did not queue (one it
   gave up on, or another backend process's) answers `409`; one that is only
-  finishing its last turn is waited for up to 10 s first. That read is sent
-  once more without `x-conversation-id`: a one-off conversation in the same
-  folder.
+  finishing its last turn is waited for up to 10 s first. That read goes to the
+  cloud provider without pausing the bridge, and the folder's next read starts
+  fresh.
 - A read without a device ID goes to `…/anonymous/…` without
   `x-conversation-id`, so it is a conversation of its own: strangers are never
   merged. The app sends one; with `AI_LOCAL_VISION_DEVICES=all`, a request
@@ -264,6 +264,29 @@ and the HTTP API page lists each device's day as a client.
   or failed delete waits another round of reads, and the read itself always
   goes ahead. Through a tunnel the delete needs `LOCAL_CLAUDE_TOKEN`, whatever
   the server's Access says. `0` keeps one conversation per folder.
+- **Unanswered reads.** Mother Claude keeps a turn that failed in its
+  conversation without taking it back, so a `latest` read after it would see
+  that board, unanswered, in its history (and an image the API can't process
+  would fail every later read there). So after a read that timed out, met a
+  busy conversation (`409`), or failed with an error that has no `error.code`
+  (a turn's own error, whatever its status: `400`, `401`, `402`, `429` at the
+  plan's limit, `5xx`), the folder's next read first forgets that conversation
+  and begins a fresh one. Error answers never name their conversation, so it
+  is the one the folder's earlier answers named, or after a restart the newest
+  that `GET /v1/conversations` lists for the folder (none listed: Mother Claude
+  already forgot it, as it does a conversation whose first read failed).
+  Mother Claude's own refusals carry an `error.code` (`api_key_required`,
+  `bridge_not_started`, its failed-auth block's `rate_limited`, …) and come
+  before any turn, so they leave the conversation alone, as do a complete
+  answer that is not a board and a request that never reached Mother Claude.
+  While the conversation is still stopping that turn (the delete answers
+  `409`), the read goes to the cloud provider and the next one tries again. A
+  delete that is refused or fails lets the read go ahead and is tried again at
+  the next read; Mother Claude's own `404` means the conversation is already
+  gone. The marks are also kept in `<HINTS_DATA_DIR>/local-claude-unanswered.json`
+  (each folder as its SHA-256, since a folder names its device; at most 1000,
+  dropped after a week), because Mother Claude can't tell such a conversation
+  apart and a restart before the folder's next read would otherwise lose them.
 - The fixed prompt is the system prompt and stays byte-identical, since a
   conversation only goes on under the same one. Each read's message carries the
   image, an instruction to read only that image (earlier boards are history),
@@ -274,8 +297,7 @@ refuse `latest` with a `400`, so every local read falls back to `AI_PROVIDER`.
 
 **Never retried.** A read is a turn, and a turn is never sent twice: a
 connection failure can leave one running even when the backend never saw its
-answer. The `409` resend above is not a retry, since a `409` comes back before
-any turn starts.
+answer. A read that meets a busy conversation (`409`) is not sent again either.
 
 **Errors.** Mother Claude answers in the Claude API's error envelope, with its
 own `error.code`. Not started (`bridge_not_started`), Claude signed out
