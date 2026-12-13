@@ -28,6 +28,9 @@ describe('Backend (e2e)', () => {
     process.env.ENGINE_PROVIDER = 'mock';
     process.env.AI_PROVIDER_ENFORCE = 'false';
     process.env.ENGINE_PROVIDER_ENFORCE = 'false';
+    // Nor a local vision bridge: with AI_LOCAL_VISION_DEVICES=all in .env, every
+    // screenshot below would first be sent to the real Local Claude or Codex.
+    process.env.AI_LOCAL_VISION_PROVIDER = 'none';
 
     const moduleRef: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
