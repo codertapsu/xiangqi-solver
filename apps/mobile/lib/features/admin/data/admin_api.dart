@@ -17,6 +17,33 @@ class AdminException implements Exception {
   String toString() => 'AdminException($code/$statusCode): $message';
 }
 
+/// One device's Hint Grant as the admin API reports it.
+class AdminGrant {
+  const AdminGrant({required this.hints, this.setAt, this.deliveredAt});
+
+  factory AdminGrant.fromJson(Map<dynamic, dynamic> json) => AdminGrant(
+    hints: (json['hints'] as num).toInt(),
+    setAt: DateTime.tryParse('${json['setAt'] ?? ''}'),
+    deliveredAt: DateTime.tryParse('${json['deliveredAt'] ?? ''}'),
+  );
+
+  final int hints;
+
+  /// When it was last saved for the device's installed app; null for a grant
+  /// that only sets the starting balance of a reinstall (never saved here).
+  final DateTime? setAt;
+
+  /// When the device took that save; null or earlier than [setAt] = waiting.
+  final DateTime? deliveredAt;
+
+  /// Saved for the installed app, which hasn't taken it yet.
+  bool get isWaiting {
+    final saved = setAt;
+    final delivered = deliveredAt;
+    return saved != null && (delivered == null || delivered.isBefore(saved));
+  }
+}
+
 /// Client for the backend admin API (`/api/admin/*`).
 ///
 /// Uses the shared Dio (which already sends the stable `x-device-id`) and adds
@@ -63,9 +90,10 @@ class AdminApi {
 
   // --- Hint grants ---------------------------------------------------------
 
-  Future<Map<String, int>> getGrants() async {
-    final data = await _send('GET', AppConstants.adminGrantsPath) as Map;
-    return data.map((k, v) => MapEntry(k as String, (v as num).toInt()));
+  /// Every grant with whether its last save reached the device's app.
+  Future<Map<String, AdminGrant>> getGrants() async {
+    final data = await _send('GET', AppConstants.adminGrantDetailsPath) as Map;
+    return data.map((k, v) => MapEntry(k as String, AdminGrant.fromJson(v as Map)));
   }
 
   Future<void> setGrant(String deviceId, int hints) =>

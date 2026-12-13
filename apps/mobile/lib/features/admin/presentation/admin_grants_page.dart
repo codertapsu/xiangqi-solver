@@ -3,12 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:intl/intl.dart';
 import 'package:xiangqi_solver/l10n/gen/app_localizations.dart';
 
+import '../data/admin_api.dart';
 import 'admin_providers.dart';
 
-/// Admin manager for `grants.json` — the manual per-device starting hint
-/// balances. View / add / edit / remove entries.
+/// Admin manager for `grants.json` — the manual per-device hint balances: the
+/// starting balance of every reinstall, and (once per save) the balance of the
+/// app already installed. View / add / edit / remove entries, and see whether
+/// each save has reached the device's app.
 class AdminGrantsPage extends ConsumerStatefulWidget {
   const AdminGrantsPage({super.key});
 
@@ -17,7 +21,7 @@ class AdminGrantsPage extends ConsumerStatefulWidget {
 }
 
 class _AdminGrantsPageState extends ConsumerState<AdminGrantsPage> {
-  Map<String, int>? _grants;
+  Map<String, AdminGrant>? _grants;
   bool _loading = true;
   String? _error;
 
@@ -93,6 +97,16 @@ class _AdminGrantsPageState extends ConsumerState<AdminGrantsPage> {
     }
   }
 
+  /// Whether the grant's last save has reached the device's installed app.
+  String _status(AppLocalizations l10n, AdminGrant grant) {
+    final delivered = grant.deliveredAt;
+    if (grant.setAt == null) return l10n.adminGrantReinstallOnly;
+    if (grant.isWaiting || delivered == null) return l10n.adminGrantWaiting;
+    return l10n.adminGrantReceived(
+      DateFormat.yMMMd(l10n.localeName).add_Hm().format(delivered.toLocal()),
+    );
+  }
+
   void _snack(String message) {
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
@@ -136,11 +150,21 @@ class _AdminGrantsPageState extends ConsumerState<AdminGrantsPage> {
                   return Card(
                     child: ListTile(
                       leading: const Icon(Icons.card_giftcard_outlined),
-                      title: Text('${e.value}  ${l10n.adminGrantHints}'),
-                      subtitle: Text(
-                        e.key,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
+                      title: Text('${e.value.hints}  ${l10n.adminGrantHints}'),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            e.key,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _status(l10n, e.value),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
                       ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -149,7 +173,7 @@ class _AdminGrantsPageState extends ConsumerState<AdminGrantsPage> {
                             icon: const Icon(Icons.edit_outlined),
                             onPressed: () => _edit(
                               deviceId: e.key,
-                              hints: e.value,
+                              hints: e.value.hints,
                             ),
                           ),
                           IconButton(

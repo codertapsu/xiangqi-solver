@@ -123,6 +123,7 @@ class AppConstants {
   static const String adminStatusPath = '$apiPrefix/admin/status';
   static const String adminConfigPath = '$apiPrefix/admin/config';
   static const String adminGrantsPath = '$apiPrefix/admin/grants';
+  static const String adminGrantDetailsPath = '$apiPrefix/admin/grants/details';
   static const String adminInstallsPath = '$apiPrefix/admin/installs';
 
   /// SharedPreferences key for the stable per-device id (also sent as the

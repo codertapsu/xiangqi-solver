@@ -726,7 +726,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get adminMenuGrants => 'Hint grants';
 
   @override
-  String get adminMenuGrantsDesc => 'Set starting hint balances by device.';
+  String get adminMenuGrantsDesc =>
+      'Set a device\'s hints: in its app now, and on every reinstall.';
 
   @override
   String get adminMenuInstalls => 'Install ledger';
@@ -868,6 +869,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get adminGrantRemoved => 'Grant removed.';
+
+  @override
+  String get adminGrantWaiting => 'Waiting for the app to open';
+
+  @override
+  String adminGrantReceived(String when) {
+    return 'Received $when';
+  }
+
+  @override
+  String get adminGrantReinstallOnly =>
+      'Only on reinstall. Save it to send it to the app.';
 
   @override
   String get adminInstallsEmpty => 'No installs recorded.';

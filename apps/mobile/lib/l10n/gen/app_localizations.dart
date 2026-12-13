@@ -1289,7 +1289,7 @@ abstract class AppLocalizations {
   /// No description provided for @adminMenuGrantsDesc.
   ///
   /// In en, this message translates to:
-  /// **'Set starting hint balances by device.'**
+  /// **'Set a device\'s hints: in its app now, and on every reinstall.'**
   String get adminMenuGrantsDesc;
 
   /// No description provided for @adminMenuInstalls.
@@ -1561,6 +1561,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Grant removed.'**
   String get adminGrantRemoved;
+
+  /// Hint grants list: the grant was saved, and the device's app has not opened since to take it (apps older than this feature never do).
+  ///
+  /// In en, this message translates to:
+  /// **'Waiting for the app to open'**
+  String get adminGrantWaiting;
+
+  /// Hint grants list: when the device's app took the saved grant.
+  ///
+  /// In en, this message translates to:
+  /// **'Received {when}'**
+  String adminGrantReceived(String when);
+
+  /// Hint grants list: an old grant that only sets the starting balance of a reinstall until it is saved again from this screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Only on reinstall. Save it to send it to the app.'**
+  String get adminGrantReinstallOnly;
 
   /// No description provided for @adminInstallsEmpty.
   ///

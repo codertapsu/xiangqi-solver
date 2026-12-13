@@ -727,7 +727,8 @@ class AppLocalizationsVi extends AppLocalizations {
   String get adminMenuGrants => 'Cấp lượt';
 
   @override
-  String get adminMenuGrantsDesc => 'Đặt số lượt khởi đầu theo từng thiết bị.';
+  String get adminMenuGrantsDesc =>
+      'Đặt số lượt của từng thiết bị: áp dụng ngay trong ứng dụng và mỗi lần cài lại.';
 
   @override
   String get adminMenuInstalls => 'Sổ cài đặt';
@@ -868,6 +869,18 @@ class AppLocalizationsVi extends AppLocalizations {
 
   @override
   String get adminGrantRemoved => 'Đã xóa cấp lượt.';
+
+  @override
+  String get adminGrantWaiting => 'Đang chờ ứng dụng mở để nhận';
+
+  @override
+  String adminGrantReceived(String when) {
+    return 'Đã nhận lúc $when';
+  }
+
+  @override
+  String get adminGrantReinstallOnly =>
+      'Chỉ áp dụng khi cài lại. Lưu lại để gửi tới ứng dụng.';
 
   @override
   String get adminInstallsEmpty => 'Chưa ghi nhận cài đặt nào.';
