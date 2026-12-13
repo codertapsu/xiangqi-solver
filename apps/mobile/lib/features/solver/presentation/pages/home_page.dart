@@ -19,6 +19,7 @@ import '../../../monetization/presentation/banner_ad.dart';
 import '../../../monetization/presentation/get_more_hints_sheet.dart';
 import '../../../monetization/presentation/hint_balance_chip.dart';
 import '../../../monetization/presentation/mobile_ads_provider.dart';
+import '../../../monetization/presentation/wallet_providers.dart';
 import '../../../onboarding/presentation/welcome_sheet.dart';
 import '../../../settings/data/settings_repository.dart';
 import '../../data/analysis_api.dart';
@@ -76,6 +77,8 @@ class _HomePageState extends ConsumerState<HomePage> {
         final solver = ref.read(solverModeProvider.notifier);
         unawaited(solver.resumePendingStart());
         unawaited(solver.refreshRunning());
+        // Pick up a Hint Grant an admin saved while the app was in the background.
+        unawaited(ref.read(walletProvider.notifier).syncGrant());
       },
     );
     // On app open: start the background on-device engine net download (it

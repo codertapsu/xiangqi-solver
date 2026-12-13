@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xiangqi_solver/features/monetization/data/billing_service.dart';
+import 'package:xiangqi_solver/features/monetization/data/hint_grant_api.dart';
 import 'package:xiangqi_solver/features/monetization/presentation/wallet_providers.dart';
 import 'package:xiangqi_solver/features/solver/presentation/providers/solver_providers.dart';
 
@@ -135,5 +136,104 @@ void main() {
     });
     c.read(walletProvider.notifier).spendForOwnKey(3);
     expect(c.read(walletProvider), 4);
+  });
+
+  group('a Hint Grant saved on the server', () {
+    const saved = HintGrantSave(hints: 40, setAt: '2026-12-13T08:00:00.000Z');
+    const seeded = {'hints.seeded': true, 'hints.balance': 7};
+
+    Future<(ProviderContainer, FakeHintGrantApi)> launch(
+      FakeHintGrantApi api, {
+      Map<String, Object> seed = seeded,
+    }) async {
+      final c = await boot(seed: seed, hintGrant: hintGrantApiProvider.overrideWithValue(api));
+      c.read(walletProvider); // construct → load → the launch check
+      await pumpEventQueue();
+      return (c, api);
+    }
+
+    test('sets the balance to the granted amount at launch and acknowledges it', () async {
+      final (c, api) = await launch(FakeHintGrantApi(waiting: saved));
+      expect(c.read(walletProvider), 40, reason: 'replaces the 7 held before');
+      expect(api.acknowledged, [saved.setAt]);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt('hints.balance'), 40);
+      expect(prefs.getString('hints.grantApplied'), saved.setAt);
+    });
+
+    test('can lower the balance too (the grant is the balance, not a credit)', () async {
+      final (c, _) = await launch(
+        FakeHintGrantApi(waiting: const HintGrantSave(hints: 2, setAt: 'save-low')),
+        seed: {'hints.seeded': true, 'hints.balance': 90},
+      );
+      expect(c.read(walletProvider), 2);
+    });
+
+    test('never applies the same save twice when its acknowledgement was lost', () async {
+      final (c, api) = await launch(
+        FakeHintGrantApi(waiting: saved),
+        seed: {...seeded, 'hints.grantApplied': saved.setAt},
+      );
+      expect(c.read(walletProvider), 7, reason: 'already applied before: spends since then stay');
+      expect(api.acknowledged, [saved.setAt], reason: 'but the server is told again');
+    });
+
+    test('applies a newer save of the same grant again', () async {
+      final (c, _) = await launch(
+        FakeHintGrantApi(waiting: const HintGrantSave(hints: 40, setAt: 'save-2')),
+        seed: {...seeded, 'hints.grantApplied': 'save-1'},
+      );
+      expect(c.read(walletProvider), 40);
+    });
+
+    test('keeps a credit that landed while the check was in flight', () async {
+      final answer = Completer<HintGrantSave?>();
+      final api = FakeHintGrantApi(waitingPending: answer.future);
+      final c = await boot(seed: seeded, hintGrant: hintGrantApiProvider.overrideWithValue(api));
+      final w = c.read(walletProvider.notifier);
+      await pumpEventQueue(); // the launch check is waiting for the server
+      w.add(5); // a purchase lands meanwhile
+      answer.complete(saved);
+      await pumpEventQueue();
+      expect(c.read(walletProvider), 45, reason: '40 granted + 5 bought while asking');
+    });
+
+    test('changes nothing when nothing waits, or the server cannot be reached', () async {
+      final (quiet, quietApi) = await launch(FakeHintGrantApi());
+      expect(quiet.read(walletProvider), 7);
+      expect(quietApi.acknowledged, isEmpty);
+
+      final (offline, offlineApi) = await launch(
+        FakeHintGrantApi(waitingError: Exception('offline')),
+      );
+      expect(offline.read(walletProvider), 7);
+      expect(offlineApi.waitingCalls, 1);
+      // Failed, so coming back to the app asks again straight away.
+      await offline.read(walletProvider.notifier).syncGrant();
+      expect(offlineApi.waitingCalls, 2);
+    });
+
+    test('keeps the applied grant when only the acknowledgement fails', () async {
+      final (c, api) = await launch(FakeHintGrantApi(waiting: saved, ackError: Exception('lost')));
+      expect(c.read(walletProvider), 40);
+      expect(api.acknowledged, isEmpty);
+      expect((await SharedPreferences.getInstance()).getString('hints.grantApplied'), saved.setAt);
+    });
+
+    test('waits for the install claim before checking', () async {
+      final api = FakeHintGrantApi(error: Exception('offline'), waiting: saved);
+      final c = await boot(hintGrant: hintGrantApiProvider.overrideWithValue(api));
+      c.read(walletProvider);
+      await pumpEventQueue();
+      expect(api.waitingCalls, 0, reason: 'unseeded: the claim decides the first balance');
+      expect(c.read(walletProvider), 0);
+    });
+
+    test('asks again on resume only a few minutes after an answer', () async {
+      final (c, api) = await launch(FakeHintGrantApi());
+      expect(api.waitingCalls, 1);
+      await c.read(walletProvider.notifier).syncGrant(); // an immediate resume
+      expect(api.waitingCalls, 1);
+    });
   });
 }

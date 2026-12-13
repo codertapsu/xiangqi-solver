@@ -40,6 +40,7 @@ final hintGrantApiProvider = Provider<HintGrantApi>((ref) {
 /// (`POST /api/hints/claim`) so the free hints can't be farmed by reinstalling
 /// (install ledger + manual "Hint Grants"); thereafter the balance is credited by
 /// [add] (ad reward / purchase) and consumed by [spend] (one per cloud analysis).
+/// An admin can also set it from the server with a Hint Grant ([syncGrant]).
 /// Persisted to [SharedPreferences] on every change.
 class HintWalletNotifier extends StateNotifier<int> {
   HintWalletNotifier(this._ref) : super(0) {
@@ -52,12 +53,21 @@ class HintWalletNotifier extends StateNotifier<int> {
   static const String _kSeeded = 'hints.seeded';
   static const String _kOwnKeyCounter = 'hints.ownKeyCounter';
 
+  /// The `setAt` of the last Hint Grant save applied, so none applies twice.
+  static const String _kGrantApplied = 'hints.grantApplied';
+
+  /// After an answer, coming back to the app asks again only after this long.
+  static const Duration _grantRecheckInterval = Duration(minutes: 5);
+  DateTime? _grantAnsweredAt;
+  bool _checkingGrant = false;
+
   SharedPreferences get _prefs => _ref.read(sharedPreferencesProvider);
 
   Future<void> _load() async {
     final prefs = _prefs;
     if (prefs.getBool(_kSeeded) ?? false) {
       state = prefs.getInt(_kBalance) ?? 0;
+      unawaited(syncGrant());
       return;
     }
     // First ever launch on this install — the BACKEND decides the starting
@@ -68,6 +78,7 @@ class HintWalletNotifier extends StateNotifier<int> {
     // Re-check in case a concurrent path seeded while we awaited.
     if (prefs.getBool(_kSeeded) ?? false) {
       state = prefs.getInt(_kBalance) ?? 0;
+      unawaited(syncGrant());
       return;
     }
     if (granted == null) {
@@ -85,6 +96,46 @@ class HintWalletNotifier extends StateNotifier<int> {
     // Add the grant to whatever balance was credited WHILE we awaited the claim
     // (a purchase/ad reward can land mid-claim) rather than overwriting it.
     _set((prefs.getInt(_kBalance) ?? 0) + granted);
+    // The claim already delivered any grant save waiting for this device; this
+    // only catches one saved since.
+    unawaited(syncGrant());
+  }
+
+  /// Applies a Hint Grant an admin saved for this device on the server: the
+  /// balance becomes the granted amount, whatever it was, once per save. Runs at
+  /// launch and when the app comes back to the foreground (then at most every
+  /// [_grantRecheckInterval] after an answer). Only after the install claim has
+  /// seeded the wallet. A failure changes nothing and the next check retries;
+  /// the server is told once the save is applied, and a save already applied
+  /// (its acknowledgement lost) is only acknowledged again, never re-applied.
+  Future<void> syncGrant() async {
+    if (_checkingGrant || !(_prefs.getBool(_kSeeded) ?? false)) return;
+    final answeredAt = _grantAnsweredAt;
+    if (answeredAt != null &&
+        DateTime.now().difference(answeredAt) < _grantRecheckInterval) {
+      return;
+    }
+    _checkingGrant = true;
+    try {
+      final api = _ref.read(hintGrantApiProvider);
+      final before = state;
+      final grant = await api.waitingGrant().timeout(const Duration(seconds: 6));
+      _grantAnsweredAt = DateTime.now();
+      if (grant == null || !mounted) return;
+      if (_prefs.getString(_kGrantApplied) != grant.setAt) {
+        // The grant replaces the balance as it stood when we asked; a credit or
+        // spend that landed while we waited still counts on top of it.
+        final next = grant.hints + (state - before);
+        _set(next < 0 ? 0 : next);
+        await _prefs.setString(_kGrantApplied, grant.setAt);
+        _log.info('Applied a hint grant: balance set to ${grant.hints}.');
+      }
+      await api.acknowledge(grant.setAt).timeout(const Duration(seconds: 6));
+    } catch (e) {
+      _log.info('Hint grant check failed; will try again later: $e');
+    } finally {
+      _checkingGrant = false;
+    }
   }
 
   /// The starting hint balance from the backend, or `null` when the claim

@@ -114,6 +114,11 @@ class AppConstants {
   /// Install-grant: starting hint balance for this device on (re)install.
   static const String hintsClaimPath = '$apiPrefix/hints/claim';
 
+  /// A hint grant an admin saved for this device, waiting for the installed app
+  /// (GET), and the app's acknowledgement that it applied it (POST).
+  static const String hintsGrantPath = '$apiPrefix/hints/grant';
+  static const String hintsGrantAckPath = '$apiPrefix/hints/grant/ack';
+
   /// Admin API (device-id + shared-secret protected; see AdminApi).
   static const String adminStatusPath = '$apiPrefix/admin/status';
   static const String adminConfigPath = '$apiPrefix/admin/config';
