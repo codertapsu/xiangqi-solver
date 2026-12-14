@@ -8,6 +8,7 @@ import { OpenAiVisionProvider } from './providers/openai.provider';
 import { ApikeyFunVisionProvider } from './providers/apikeyfun.provider';
 import { LocalCodexVisionProvider } from './providers/local-codex.provider';
 import { LocalClaudeVisionProvider } from './providers/local-claude.provider';
+import { LocalClaudeGroupingCheck } from './providers/local-claude-grouping.check';
 import { LocalCodexVisionAllowlist } from './local-codex-vision.allowlist';
 import { LocalVisionGate } from './local-vision.gate';
 
@@ -31,6 +32,7 @@ import { LocalVisionGate } from './local-vision.gate';
     ApikeyFunVisionProvider,
     LocalCodexVisionProvider,
     LocalClaudeVisionProvider,
+    LocalClaudeGroupingCheck,
     LocalCodexVisionAllowlist,
     LocalVisionGate,
   ],

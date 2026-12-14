@@ -7,6 +7,7 @@ import { ErrorLogService } from '../../logging/error-log.service';
 import { ExtractBoardStateInput } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
 import { isReadFailure } from '../local-vision.gate';
+import { LocalClaudeGroupingCheck } from './local-claude-grouping.check';
 import { LOCAL_CLAUDE_SYSTEM_PROMPT, LocalClaudeVisionProvider } from './local-claude.provider';
 
 const VALID_BOARD = JSON.stringify({
@@ -341,6 +342,20 @@ describe('LocalClaudeVisionProvider', () => {
   });
 
   describe('grouping', () => {
+    it('tells the grouping check about every answered read, and only those', async () => {
+      scriptFetch([message(), apiError(500, 'api_error', 'Internal error.')]);
+      const groupingCheck = {
+        afterAnsweredRead: jest.fn().mockResolvedValue(undefined),
+      } as unknown as LocalClaudeGroupingCheck;
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog, groupingCheck);
+
+      await provider.extractBoardState(input);
+      expect(groupingCheck.afterAnsweredRead).toHaveBeenCalledTimes(1);
+
+      await expect(provider.extractBoardState(input)).rejects.toBeInstanceOf(HttpException);
+      expect(groupingCheck.afterAnsweredRead).toHaveBeenCalledTimes(1);
+    });
+
     it("sends every read of a device's day with the same two headers, and only the new image", async () => {
       const calls = scriptFetch([message()]);
       const provider = new LocalClaudeVisionProvider(configWith(), errorLog);

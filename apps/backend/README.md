@@ -236,6 +236,20 @@ model), or starts one. With the default template that is one conversation per
 device per day (a fresh one every `LOCAL_CLAUDE_READS_PER_CONVERSATION` reads),
 and the HTTP API page lists each device's day as a client.
 
+**The grouping is checked, not assumed.** It holds only while the server tells
+clients apart by the X-Client-Id header, and a server started with other
+settings gives no error: all reads land in one folder, so every device's
+`latest` goes on in one shared conversation, devices collide on it, and it
+never starts fresh. So `LocalClaudeGroupingCheck` lists the conversations of
+`xiangqi-solver/grouping-check`, a folder no read goes to (`GET
+/v1/conversations?limit=1`, no model usage). It runs at startup, again after
+the first answered read, and then at most once an hour after an answered read.
+That folder lists nothing while folders are kept apart. A listed conversation
+logs a warning (`does NOT keep reads apart by device`), and so does a check that
+can't be made (a wrong key, the server unreachable). An empty shared folder
+looks like a kept-apart one, which is why the check after the first answered
+read is the one that proves it.
+
 - A folder's reads run one at a time, so a device never collides with itself on
   its own conversation. A read waiting behind a slow one gives up at its own
   deadline, in time for the cloud fallback.

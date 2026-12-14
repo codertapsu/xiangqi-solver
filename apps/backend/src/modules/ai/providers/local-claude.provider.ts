@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   OnModuleDestroy,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -19,13 +20,21 @@ import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service
 import { LruCache } from '../../../common/utils/lru-cache';
 import { describeFetchError } from './fetch-error.util';
 import {
+  ANTHROPIC_VERSION,
+  CLIENT_HEADER,
+  DEFAULT_LOCAL_CLAUDE_URL,
+  errorOf,
+  isRecord,
+  parseJson,
+} from './local-claude-api';
+import { LocalClaudeGroupingCheck } from './local-claude-grouping.check';
+import {
   DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
   folderName,
   resolveClientId,
 } from './local-claude-client-id';
 import { UNANSWERED_FILE, UnansweredMarks } from './local-claude-unanswered.store';
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:5612';
 /**
  * A board read is a single vision turn, not a coding task, so it should take
  * seconds (the first read of a conversation also starts a Claude Code process,
@@ -42,14 +51,10 @@ const COUNTED_FOLDERS = 1_000;
 /** How long forgetting a full conversation may hold up the read that follows it. */
 const FORGET_TIMEOUT_MS = 5_000;
 
-/** The Claude API version the requests are written against. */
-const ANTHROPIC_VERSION = '2023-06-01';
 /** Names the conversation to go on in; every answer names the one it went on in. */
 const CONVERSATION_HEADER = 'x-conversation-id';
 /** Goes on in the client folder's latest conversation with the same settings, or starts one. */
 const LATEST_CONVERSATION = 'latest';
-/** The read's folder, when Mother Claude tells clients apart by this header. */
-const CLIENT_HEADER = 'X-Client-Id';
 
 /**
  * The system prompt of every read. It must stay byte-identical from request to
@@ -135,36 +140,6 @@ type ConversationUse = 'latest' | 'one-off';
 interface ClaudeMessage {
   content?: unknown;
   stop_reason?: unknown;
-}
-
-/** The Claude API's error envelope, with Mother Claude's own `code` when it has one. */
-interface ClaudeApiErrorEnvelope {
-  error?: {
-    type?: unknown;
-    message?: unknown;
-    code?: unknown;
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object';
-}
-
-/** A body as JSON, or undefined when it is empty or not JSON. */
-function parseJson(text: string): unknown {
-  try {
-    return text.trim() ? (JSON.parse(text) as unknown) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** The fields of the Claude API's error envelope, where they are strings. */
-function errorOf(payload: unknown): { type?: string; code?: string; message?: string } {
-  const error = isRecord(payload) ? (payload as ClaudeApiErrorEnvelope).error : undefined;
-  const text = (value: unknown): string | undefined =>
-    typeof value === 'string' ? value : undefined;
-  return { type: text(error?.type), code: text(error?.code), message: text(error?.message) };
 }
 
 /** The `code` of a failure this provider threw. */
@@ -262,6 +237,8 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
   constructor(
     private readonly config: ConfigService,
     private readonly errorLog: ErrorLogService,
+    /** Told of every answered read; see LocalClaudeGroupingCheck. */
+    @Optional() private readonly groupingCheck?: LocalClaudeGroupingCheck,
   ) {
     const dataDir = this.config.get<AppConfig['hints']>('app.hints')?.dataDir;
     this.unanswered = new UnansweredMarks(
@@ -319,7 +296,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
   private settingsFor(input: ExtractBoardStateInput): ReadSettings {
     const ai = this.config.get<AppConfig['ai']>('app.ai');
     return {
-      baseUrl: (ai?.localClaudeUrl?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, ''),
+      baseUrl: (ai?.localClaudeUrl?.trim() || DEFAULT_LOCAL_CLAUDE_URL).replace(/\/+$/, ''),
       token: ai?.localClaudeToken?.trim() || '',
       model: input.modelOverride?.trim() || ai?.localClaudeModel?.trim() || '',
       effort: ai?.localClaudeEffort?.trim() || '',
@@ -866,6 +843,9 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         elapsedMs: Date.now() - startedAt,
       })}`,
     );
+    // A conversation now exists, so a folder no read uses can tell whether
+    // Mother Claude really keeps folders apart.
+    void this.groupingCheck?.afterAnsweredRead();
     return result;
   }
 
