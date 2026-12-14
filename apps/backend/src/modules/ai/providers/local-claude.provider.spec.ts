@@ -83,6 +83,7 @@ function message(
     conversationId?: string | null;
     stopReason?: string;
     content?: unknown[];
+    serverTiming?: string;
   } = {},
 ): Response {
   const conversationId = options.conversationId === undefined ? CONV_A : options.conversationId;
@@ -91,6 +92,7 @@ function message(
     'request-id': 'req_ok',
   };
   if (conversationId) headers['x-conversation-id'] = conversationId;
+  if (options.serverTiming) headers['server-timing'] = options.serverTiming;
   return new Response(
     JSON.stringify({
       id: 'msg_mc0123456789abcdef0123',
@@ -325,6 +327,25 @@ describe('LocalClaudeVisionProvider', () => {
       expect(body).not.toHaveProperty('model');
       expect(body.output_config).toEqual({ effort: 'high' });
       expect(body.max_tokens).toBe(4096);
+    });
+
+    it("logs where an answer's time went when Mother Claude says (Server-Timing)", async () => {
+      const timing =
+        'mc;dur=31, queue;dur=0, open;dur=2;desc="a ready Claude Code", ttft;dur=2410, total;dur=3302';
+      scriptFetch([message({ serverTiming: timing }), message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+      const completed = (): Record<string, unknown>[] =>
+        loggerLogSpy.mock.calls
+          .map((args: unknown[]) => String(args[0]))
+          .filter((line) => line.startsWith('Local Claude request completed: '))
+          .map((line) => JSON.parse(line.slice(line.indexOf('{'))) as Record<string, unknown>);
+
+      await provider.extractBoardState(input);
+      await provider.extractBoardState(input);
+
+      expect(completed()[0].serverTiming).toBe(timing);
+      // Versions that send none leave the field out.
+      expect(completed()[1]).not.toHaveProperty('serverTiming');
     });
 
     it('sends the bearer token only when one is configured', async () => {

@@ -250,6 +250,12 @@ can't be made (a wrong key, the server unreachable). An empty shared folder
 looks like a kept-apart one, which is why the check after the first answered
 read is the one that proves it.
 
+Each answered read logs `Local Claude request completed` with its conversation
+and its time (`elapsedMs`, from the request to the parsed board). From Mother
+Claude versions that send one, it also logs the answer's `Server-Timing` header:
+Mother Claude's own time, the queue, opening Claude Code, its start, time to
+first token, generation and the total.
+
 - A folder's reads run one at a time, so a device never collides with itself on
   its own conversation. A read waiting behind a slow one gives up at its own
   deadline, in time for the cloud fallback.

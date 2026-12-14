@@ -55,6 +55,8 @@ const FORGET_TIMEOUT_MS = 5_000;
 const CONVERSATION_HEADER = 'x-conversation-id';
 /** Goes on in the client folder's latest conversation with the same settings, or starts one. */
 const LATEST_CONVERSATION = 'latest';
+/** How much of an answer's `Server-Timing` header goes in the log. */
+const SERVER_TIMING_LOG_CHARS = 300;
 
 /**
  * The system prompt of every read. It must stay byte-identical from request to
@@ -128,6 +130,8 @@ interface Exchange {
   /** The conversation the request went on in, as the answer names it. */
   conversationId?: string;
   requestId?: string;
+  /** Where the answer's time went, as Mother Claude reports it (newer versions); for the log. */
+  serverTiming?: string;
 }
 
 /**
@@ -692,6 +696,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         payload: text.trim() ? (JSON.parse(text) as unknown) : undefined,
         conversationId: this.conversationIdOf(response),
         requestId: response.headers.get('request-id') ?? undefined,
+        serverTiming: this.serverTimingOf(response),
       };
     } catch (err) {
       const timedOut =
@@ -758,6 +763,17 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
   /** The conversation the answer says it went on in (for the log only). */
   private conversationIdOf(response: Response): string | undefined {
     return response.headers.get(CONVERSATION_HEADER)?.trim().slice(0, 100) || undefined;
+  }
+
+  /**
+   * The answer's `Server-Timing` header, for the log only: Mother Claude's own
+   * time, the queue, opening Claude Code, its start, time to first token,
+   * generation and the total, in ms. Older versions send none.
+   */
+  private serverTimingOf(response: Response): string | undefined {
+    return (
+      response.headers.get('server-timing')?.trim().slice(0, SERVER_TIMING_LOG_CHARS) || undefined
+    );
   }
 
   /** Judges an answer: a board, or a typed failure. */
@@ -841,6 +857,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         conversation: use,
         ...(exchange.conversationId ? { conversationId: exchange.conversationId } : {}),
         elapsedMs: Date.now() - startedAt,
+        ...(exchange.serverTiming ? { serverTiming: exchange.serverTiming } : {}),
       })}`,
     );
     // A conversation now exists, so a folder no read uses can tell whether
@@ -895,6 +912,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
       ...(errorCode ? { errorCode } : {}),
       errorMessage: detail,
       ...(exchange.requestId ? { requestId: exchange.requestId } : {}),
+      ...(exchange.serverTiming ? { serverTiming: exchange.serverTiming } : {}),
       elapsedMs: Date.now() - startedAt,
     });
     return failure;
