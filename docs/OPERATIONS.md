@@ -147,14 +147,20 @@ Each part is `name;dur=<ms>;desc="…"`, as Mother Claude measured it:
 | --- | --- |
 | `mc` | Mother Claude's own handling (a few ms) |
 | `queue` | Waiting in Mother Claude's queue (when it had to) |
-| `open` | Only on a conversation's first read: getting Claude Code, either `a ready Claude Code` (about 0.05 s) or `starting Claude Code` (about 0.3 s, plus a slower `start`) |
+| `open` | Only when the read needs a Claude Code process (a conversation's first read, or its next read after 10 idle minutes): either `a ready Claude Code` (about 0.05 s) or `starting Claude Code` (about 0.3 s, plus a slower `start`) |
 | `start` | Claude Code beginning the turn |
 | `ttft` | Time to the answer's first token |
 | `gen` | Writing the rest of the answer |
 | `total` | All of the above |
 
-A ready Claude Code process waits for the next new conversation and exits after 10 idle
-minutes. The first read after a quiet spell therefore starts one, which costs about 0.8 s.
+Each conversation's Claude Code process exits after 10 idle minutes, and so does the ready
+process kept for the next new conversation. A read after a quiet spell therefore starts
+one:
+
+- **A new conversation:** about 0.8 s more.
+- **A conversation picking up again:** about 3 s more, because Claude Code reloads the
+  conversation's history first. On 2026-12-15 such a read took 6.6 s, against about 3.5 s
+  for that device's other reads.
 
 `gen` depends on the board. In the test (§8), every image showed the start position, so
 after a conversation's first read the answers came in about 1.2 s. A real game's boards
@@ -398,8 +404,8 @@ in fragmented memory gets only part of its huge pages, and now keeps it that way
 
 - **Scanners** hit the public port 3000 all day and get 404s (§3.1). The API's ports
   listen on 127.0.0.1 only.
-- **The first read after 10 quiet minutes** starts Claude Code, which costs about 0.8 s
-  (§3.2).
+- **A read after 10 quiet minutes** starts Claude Code: about 0.8 s more for a new
+  conversation, and about 3 s more when a conversation picks up again (§3.2).
 - **Conversations grow** by about 2.2k input tokens a read. Rotation at 20 reads keeps
   that bounded, and reads 15–20 measured as fast as reads 2–14.
 
@@ -441,14 +447,16 @@ has stayed far below that, at most one read at a time.
 Every read on both sides was answered locally, with the same board for each image and no
 cloud fallbacks.
 
-**Real users**, as of 2026-12-15 02:52 UTC:
+**Real users**, as of 2026-12-15 04:10 UTC (23 reads in 2 conversations):
 
 | Read | Server, since the switch | Windows PC, before it |
 | --- | --- | --- |
-| First | 6.5 s (n=1; it started Claude Code) | median 8.8 s, slowest 5% 11.2 s |
-| Later | reads 2–14: median 4.0 s, max 6.0 s (n=13, one conversation) | median 3.6 s, slowest 5% 6.6 s |
+| First | median 5.8 s, max 6.5 s (n=2) | median 8.8 s, slowest 5% 11.2 s |
+| Later | reads 2–14: median 3.8 s, max 6.0 s (n=15); reads 15–20: median 3.1 s, max 6.6 s (n=6) | median 3.6 s, slowest 5% 6.6 s |
 
-There have been no failures, fallbacks, pauses or backend restarts since the switch.
+- **The 6.6 s read:** a conversation picking up again after 33 idle minutes (§3.2).
+- **Rotation:** the first real rotation, at 20 reads, happened at 03:13:39 and worked.
+- **Problems:** no failures, fallbacks, pauses or backend restarts since the switch.
 
 **Still to do** around 19:42 UTC on 2026-12-15:
 
