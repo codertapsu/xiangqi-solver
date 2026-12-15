@@ -256,6 +256,12 @@ Claude versions that send one, it also logs the answer's `Server-Timing` header:
 Mother Claude's own time, the queue, opening Claude Code, its start, time to
 first token, generation and the total.
 
+Running this in production is covered in
+[`docs/OPERATIONS.md`](../../docs/OPERATIONS.md): the health checks, the log lines and
+what they mean, the read watcher (`scripts/ops/watch-local-claude.py`), read summaries
+(`scripts/ops/local-claude-reads.py`), and switching the Claude API and back
+(`scripts/ops/switch-local-claude.py`).
+
 - A folder's reads run one at a time, so a device never collides with itself on
   its own conversation. A read waiting behind a slow one gives up at its own
   deadline, in time for the cloud fallback.

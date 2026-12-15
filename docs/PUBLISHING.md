@@ -651,7 +651,8 @@ adb shell dumpsys package com.codertapsu.xiangqi_solver | grep versionName
 - **AdMob** — impressions on the new version; zero usually means the App ID or UMP
   consent is misconfigured, or `FEATURE_USE_REAL_ADS` is still `false`.
 - **Backend** — OpenAI spend vs the per-device cap; `POST /api/hints/claim` rates;
-  watch `HINTS_DATA_DIR` disk.
+  watch `HINTS_DATA_DIR` disk. Day-to-day checks, logs, the board-read watcher, and
+  switching the Claude API are in [OPERATIONS.md](OPERATIONS.md).
 
 ---
 

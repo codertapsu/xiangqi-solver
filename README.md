@@ -98,7 +98,8 @@ xiangqi-solver/
 │   ├── ARCHITECTURE.md  Layers, module boundaries, data flow
 │   ├── API.md           Full HTTP API reference + curl examples
 │   ├── ANDROID_NATIVE.md Method/EventChannel + native components
-│   └── DEVELOPMENT.md   Dev workflow, adding providers/engines, testing
+│   ├── DEVELOPMENT.md   Dev workflow, adding providers/engines, testing
+│   └── OPERATIONS.md    Production: health, logs, the watcher, switching the Claude API
 ├── scripts/
 │   ├── setup.sh         Install backend + Flutter deps
 │   └── check.sh         Lint + test + build (tolerant, with summary)
@@ -430,3 +431,4 @@ on concurrent searches — extra requests queue, and idle engines shut down afte
 - [`docs/API.md`](docs/API.md) — full HTTP API reference + curl examples.
 - [`docs/ANDROID_NATIVE.md`](docs/ANDROID_NATIVE.md) — native components & channels.
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — dev workflow, extending providers/engines.
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — running production: health checks, logs, the read watcher, switching the Claude API and back.

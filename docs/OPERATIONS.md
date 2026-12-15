@@ -1,0 +1,428 @@
+# Operations — the production backend and its Claude API
+
+How production reads boards, how to tell that it's healthy, where the logs are, how to
+watch it, and how to switch the Claude API it uses (and switch back). Commands run from
+the repo root on a Mac that can `ssh root@103.157.205.175`, unless marked _on the
+server_.
+
+> **Companion docs:** [`apps/backend/README.md`](../apps/backend/README.md) →
+> *Local Claude specifics* (how reads are grouped, rotated and retried, and what each
+> error means) and [PUBLISHING.md §7](PUBLISHING.md#7-backend-deployment--environment)
+> (deploying the backend).
+
+---
+
+## 1. The setup at a glance
+
+Since **2026-12-14 19:41:44 UTC**, production reads boards with a Claude API that runs on
+the backend's own server. Before that, the same API ran on the operator's Windows PC
+behind an ngrok tunnel.
+
+```
+app ──HTTP──▶ backend (PM2 "xiangqi-backend", public port 3000)
+                 │  POST http://127.0.0.1:5612/v1/messages
+                 │  X-Client-Id: xiangqi-solver/<device>/<date>, x-conversation-id: latest
+                 ▼
+              Claude API (Mother Claude's HTTP API server, Docker "mc-api-test")
+                 │  any failure, a pause, or more than 4 reads at once
+                 ▼
+              cloud provider (AI_PROVIDER), so users still get a board
+```
+
+| Piece | Where | Notes |
+| --- | --- | --- |
+| Backend | `/opt/xiangqi-solver/apps/backend`, PM2 app `xiangqi-backend` | Node via nvm: non-interactive SSH needs `export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh"` before `pm2` or `node`. The server clock is UTC. |
+| Claude API | Docker container `mc-api-test` (image `mother-claude-server:<commit>`), host network | Listens **only on 127.0.0.1**: `:5612` is the API, `:6725` Mother Claude's own app. It needs a key, kept root-only in `/root/mc-api-test/api-key`. It is capped at 1 GiB of memory with no swap, 1 CPU (low CPU priority, shares 256) and 1,024 processes. Its restart policy is `unless-stopped`, so it comes back by itself after a crash or reboot. |
+| Fallback | `AI_PROVIDER` | Takes every read the Claude API fails, can't take, or is paused for (README → *Serving every device*). |
+
+**Who changes what.** The backend, its `.env` and this repo's scripts are this project's.
+The container's image, its Claude sign-in, its restarts and an optional sign-in time limit
+belong to **Mother Claude**: make those changes from the Mother Claude project. Other apps
+share this server under PM2 and Docker. Touch only `xiangqi-backend`: never restart,
+stop or reconfigure anything else.
+
+**The settings that matter** (server `.env`; see `apps/backend/.env.example` for all of
+them):
+
+| Variable | Production value |
+| --- | --- |
+| `AI_LOCAL_VISION_PROVIDER` | `claude` |
+| `AI_LOCAL_VISION_DEVICES` | `all`: every device tries the Claude API first |
+| `AI_LOCAL_VISION_MAX_CONCURRENT` | `4`: a fifth read at once goes straight to the cloud |
+| `LOCAL_CLAUDE_URL` | `http://127.0.0.1:5612` |
+| `LOCAL_CLAUDE_TOKEN` | the key in `/root/mc-api-test/api-key` (compare by fingerprint, §5) |
+| `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then the device's next read starts fresh |
+| `LOCAL_CLAUDE_TIMEOUT_MS` | `180000` (the JSON endpoints cap a read at 40 s) |
+| `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `opus[1m]` / `high` / `16384` |
+
+---
+
+## 2. Is it healthy?
+
+One look at everything the watcher (§4) checks, printed, changing nothing:
+
+```sh
+python3 -I apps/backend/scripts/ops/watch-local-claude.py --once
+#   HOST health=200 avail=1939MB swap=819MB load=0.04 container='true false 0'
+```
+
+The same by hand, _on the server_:
+
+```sh
+ssh root@103.157.205.175
+curl -s -o /dev/null -w '%{http_code} in %{time_total}s\n' http://127.0.0.1:3000/api/health
+docker exec mc-api-test mother-claude-server status   # never prints a secret
+docker stats --no-stream mc-api-test
+free -m
+```
+
+**Healthy looks like this:**
+
+- **Health:** `200` in a few milliseconds.
+- **Status:** shows `Claude Code: signed in` and `running on 127.0.0.1:5612, a key is set,
+  clients grouped by: header`. It also says `no time recorded` under *Claude sign-in*; reads
+  work regardless.
+- **The container:** well under its 1 GiB, about 67 MiB idle and about 130 MiB with a
+  conversation open, and `true false 0` in the watcher's `HOST` line (running, not
+  restarting, no restarts).
+- **Memory:** about 1.9–2.0 GB available.
+
+**Which API the backend uses right now**, with the token checked against the key file
+(fingerprints only):
+
+```sh
+ssh root@103.157.205.175 'python3 -I - status /root/mc-api-test/api-key' \
+  < apps/backend/scripts/ops/switch-local-claude.py
+#   now:     http://127.0.0.1:5612  token sha256:d33496319325
+#            token is the key in /root/mc-api-test/api-key: True
+```
+
+The `.env` is read at startup, so a changed file means nothing until a restart. The
+backend's startup line says what it actually uses (§3.1).
+
+---
+
+## 3. Logs
+
+### 3.1 The backend (PM2)
+
+_On the server:_
+
+```sh
+export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh"
+pm2 logs xiangqi-backend --lines 50        # live; Ctrl-C stops. Always name the app:
+                                           # without it you get every PM2 app on the server.
+grep -a "Local Claude" /root/.pm2/logs/xiangqi-backend-out.log | tail -n 20
+grep -a "falling back" /root/.pm2/logs/xiangqi-backend-out.log | tail -n 5
+tail -n 20 /root/.pm2/logs/xiangqi-backend-error.log
+tail -f "/opt/xiangqi-solver/apps/backend/logs/$(date -u +%F).log"   # warnings + errors, per UTC day
+```
+
+`xiangqi-backend-out.log` holds log and warn lines. `xiangqi-backend-error.log` holds
+errors only: if it hasn't changed, no read has failed. The lines carry colour codes,
+so `less -R` shows them cleanly.
+
+| Line | Meaning |
+| --- | --- |
+| `Local vision: every device tries claude at http://127.0.0.1:5612 first (at most 4 reads at once).` | Startup: the API the backend really uses. |
+| `Starting Nest application` | The backend (re)started. |
+| `Local Claude request started: {…}` | A read is going out: model, effort, image bytes, timeout. |
+| `Local Claude request completed: {…}` | Answered. `elapsedMs` is the backend's time from request to parsed board; `serverTiming` is where the API spent it (§3.2). |
+| `Local Claude conversation <id> holds 20 reads; starting the folder's next one fresh.` | Rotation. Expected after every 20 reads of a device's day. |
+| `[LocalClaudeGroupingCheck] …` | The grouping check (README → *The grouping is checked*). `keeps reads apart by device` is good; a **WARN** means every device shares one conversation. |
+| `[LocalVisionGate] Local vision failed (…); reads go to the cloud provider for N s …` | Paused after a failure. `Local vision answers again after …` means it resumed. |
+| `[AiService] Vision extraction via "local-claude" failed; falling back to "…": …` | That read went to the cloud provider. |
+| `Local Claude failure: {…}` (error log) | The failure itself: category, status, `errorCode`, `timedOut`. |
+| `Local Claude could not forget conversation …` | A rotation's delete failed. The read went ahead, and the delete is tried again later. |
+| `[AllExceptionsFilter] GET /… -> 404` for `/`, `/etc/passwd`, `/@vite/client` … | Internet scanners trying common exploits: expected, and answered 404. |
+
+The read lines carry no device IDs, keys, images or user addresses. Conversation IDs do
+appear. The scripts below hash them before they leave the server.
+
+### 3.2 Reading `serverTiming`
+
+Each part is `name;dur=<ms>;desc="…"`, as Mother Claude measured it:
+
+| Part | What it timed |
+| --- | --- |
+| `mc` | Mother Claude's own handling (a few ms) |
+| `queue` | Waiting in Mother Claude's queue (when it had to) |
+| `open` | Only on a conversation's first read: getting Claude Code, either `a ready Claude Code` (about 0.05 s) or `starting Claude Code` (about 0.3 s, plus a slower `start`) |
+| `start` | Claude Code beginning the turn |
+| `ttft` | Time to the answer's first token |
+| `gen` | Writing the rest of the answer |
+| `total` | All of the above |
+
+A ready Claude Code process waits for the next new conversation and exits after 10 idle
+minutes. The first read after a quiet spell therefore starts one, which costs about 0.8 s.
+
+`gen` depends on the board. In the test (§8), every image showed the start position, so
+after a conversation's first read the answers came in about 1.2 s. A real game's boards
+take about 3 s, as first reads do. Real users' later reads therefore take about 4 s,
+not the test's 2 s.
+
+### 3.3 Summaries: `local-claude-reads.py`
+
+```sh
+python3 -I apps/backend/scripts/ops/local-claude-reads.py --from 2026-12-15T00:00
+python3 -I apps/backend/scripts/ops/local-claude-reads.py --from 2026-12-14T19:41 --to 2026-12-14T19:48 --lines
+```
+
+It prints answered reads by position in their conversation (the first, reads 2–14,
+reads 15–20): median, slowest 5% and max, plus the `serverTiming` medians. It then lists
+every failure, fallback, rotation, pause, grouping line and restart in the window, and
+`--lines` adds the raw lines as TSV. Positions count from `--from`, so start the window at
+a switch or restart for exact positions. Example:
+
+```
+2026-12-14 19:41 to 2026-12-14 19:48 UTC: 52 answered reads in 14 conversations (via server)
+  first  n=14   median 4.0 s, slowest 5% 5.2 s, max 5.7 s
+           Server-Timing medians: ttft 837 ms, gen 3036 ms, total 3963 ms, 2 of 14 started Claude Code
+  2-14   n=26   median 2.0 s, slowest 5% 3.4 s, max 4.3 s
+  …
+```
+
+### 3.4 The Claude API
+
+`docker exec mc-api-test mother-claude-server status` (sign-in, API, key, grouping) and
+`docker stats --no-stream mc-api-test` (memory, CPU, processes) are safe to run any time.
+Restarts, updates and sign-in go through Mother Claude (§1).
+
+**When Claude is signed out or the sign-in expires:**
+
+- **What happens:** reads fail with `claude_login_required`. The backend pauses local
+  reads and serves everyone from the cloud provider, so users still get boards while the
+  cloud bill grows.
+- **The fix:** sign in again inside the container. Its status points to
+  `mother-claude-server login`, and Mother Claude's docs cover the rest.
+- **After that:** nothing else is needed. Within 5 minutes one read tries the API again,
+  and the first answer resumes local reads.
+
+---
+
+## 4. The watcher: `watch-local-claude.py`
+
+A read-only watch that runs on the Mac. It connects over SSH once a minute.
+
+```sh
+python3 -I apps/backend/scripts/ops/watch-local-claude.py                  # 110 min, then "REARM"
+python3 -I apps/backend/scripts/ops/watch-local-claude.py --minutes 1440   # a whole day
+python3 -I apps/backend/scripts/ops/watch-local-claude.py --once           # one look, printed
+```
+
+**What it checks:**
+
+- **Every minute:** only the backend's **new** log lines since its last look, out and
+  error logs (§3.1).
+- **Every 5 minutes:** the health endpoint, available memory, swap, load, and the
+  container's state.
+
+**Where it writes:**
+
+- **The log:** `~/.xiangqi-solver/watch/watch.log`, one line per finding, stamped with
+  the UTC time it saw it.
+- **Its place in the server's logs:** `watch.state.json` in the same folder. Starting it
+  again carries on from there, so nothing is missed or reported twice.
+- **Settings:** `XQ_WATCH_DIR`, `XQ_SERVER` and `XQ_API_CONTAINER` change the folder,
+  the SSH target and the container.
+
+**When it stops:**
+
+- **At the first alert:** it prints the `ALERT` lines and exits. Look into it (table
+  below), then start it again.
+- **Otherwise:** it exits after `--minutes` and prints `REARM: …`.
+- **`--once`:** prints a single pass and touches neither the log nor the saved place, so
+  it's safe while a watch runs.
+
+```sh
+tail -f ~/.xiangqi-solver/watch/watch.log                    # live
+grep -v ' HOST ' ~/.xiangqi-solver/watch/watch.log           # events only
+awk '/ READ /{print $4, $5, $6 " ms", "conversation " $7}' ~/.xiangqi-solver/watch/watch.log   # one line per read
+pgrep -fl watch-local-claude.py                              # is it running?
+```
+
+| Line | Meaning |
+| --- | --- |
+| `READ <time> <ms> <conversation> <serverTiming>` | One answered read: when, the backend's time, the conversation's hash, and §3.2's breakdown. |
+| `ROTATION …` | A conversation reached 20 reads and was deleted, as intended. |
+| `GROUPING …` / `GATE …` | The grouping check's and the pause's ordinary log lines. |
+| `HOST health=… avail=…MB swap=…MB load=… container='running restarting restarts'` | The 5-minute server check. `container='true false 0'` is good. |
+| `WATCH …` | The watcher itself couldn't reach the server (SSH timeout, no answer). It tries again a minute later. |
+| `ALERT …` | Needs a look (below). |
+
+| Alert | Means | First step |
+| --- | --- | --- |
+| `ALERT FALLBACK` | A read went to the cloud provider | Read the reason in the line. One timeout is usually a cold start. Repeats mean §3.4 or the container. |
+| `ALERT FAILURE` | `Local Claude failure` in the error log | `errorCode` names it: `claude_login_required` is §3.4; `api_key_required` / `invalid_api_key` means the key and token differ (§2); a timeout means slow or stuck. |
+| `ALERT GATE` | The backend paused local reads after a failure | Same as above. It resumes by itself once the API answers. |
+| `ALERT GROUPING` | Reads aren't kept apart by device, or the check couldn't run | `mother-claude-server status` must say `clients grouped by: header`. Otherwise ask Mother Claude. |
+| `ALERT RESTART` | The backend restarted | Expected after a deploy or switch. Otherwise check the error log for a crash. |
+| `ALERT FORGET` | A rotation's delete failed | Harmless once. Repeats mean the key or the API (§2). |
+| `ALERT HEALTH` | `/api/health` didn't answer 200 | `pm2 logs xiangqi-backend`; is the process up? |
+| `ALERT MEMORY` | Under 800 MB available | `free -m`, `docker stats --no-stream`. Don't stop other apps. |
+| `ALERT CONTAINER` | The API's container isn't running, or is restarting | `docker ps -a`, then Mother Claude. Reads are already going to the cloud. |
+
+**What it doesn't do:**
+
+- It only runs while the Mac is awake and the command (or the Claude session that started
+  it) is alive.
+- It notifies nobody: it just stops at an alert.
+- It doesn't watch other apps on the server, and it never changes anything there.
+- A log with only `HOST` lines means nobody read a board in that time, not that reads are
+  broken.
+
+---
+
+## 5. Switching the Claude API, and switching back
+
+`switch-local-claude.py` runs on the server, fed over SSH:
+
+- **`status`:** shows the current API and every `.env` backup.
+- **`switch`:** backs the `.env` up, then sets `LOCAL_CLAUDE_URL` and `LOCAL_CLAUDE_TOKEN`.
+- **`revert`:** backs up the current `.env`, then restores a chosen backup.
+
+It never prints a key, only its fingerprint, and it keeps the file's mode and owner. It
+doesn't restart anything.
+
+**Back to the Windows PC** (when the server's API is at fault). Its settings were saved
+before the move:
+
+```sh
+ssh root@103.157.205.175 'python3 -I - revert /opt/xiangqi-solver/backups/2026-12-14-before-server-api/.env' \
+  < apps/backend/scripts/ops/switch-local-claude.py
+ssh root@103.157.205.175 'export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh"; pm2 restart xiangqi-backend'
+```
+
+The Windows PC's HTTP API, its key and its ngrok tunnel must be running as before. Without
+the script, copy that backup over `/opt/xiangqi-solver/apps/backend/.env` (`cp` keeps the
+existing file's mode and owner) and restart.
+
+**To the server's API** (what production runs now):
+
+```sh
+ssh root@103.157.205.175 'python3 -I - switch /root/mc-api-test/api-key http://127.0.0.1:5612' \
+  < apps/backend/scripts/ops/switch-local-claude.py
+ssh root@103.157.205.175 'export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh"; pm2 restart xiangqi-backend'
+```
+
+**Before any restart:**
+
+- **No read in flight:** the newest `Local Claude request started` line has its
+  `completed`.
+- **A quiet hour:** reads are rarest roughly 18:00–00:00 UTC (night in Vietnam).
+- **Not 19:30–20:00 UTC:** see §6.1.
+
+**After it**, all within seconds, with nothing else to do:
+
+- `/api/health` answers 200;
+- the `Local vision:` line names the new URL;
+- `[LocalClaudeGroupingCheck]` logs at startup, and again after the first answered read
+  (`keeps reads apart by device`). That second line is the proof.
+
+Counts of reads per conversation live in memory, so a restart counts again from zero.
+
+---
+
+## 6. Known behaviour of this server
+
+### 6.1 Swap creeps up after the 19:30 UTC backup
+
+**What happens.** Another app's nightly backup runs 19:30–19:34 UTC and leaves memory
+fragmented. Afterwards swap use can climb by about 10–17 MB an hour for hours. It did on
+Dec 6, Dec 9 and Dec 14, with or without a backend restart. The Claude API's container
+plays no part: it can't swap (`memory.swap.max` is 0) and does no reclaim.
+
+**Why.** Pikafish asks the kernel for transparent huge pages for about 194 MB: its 128 MB
+hash table plus the net. It is the only process on the server that does. When memory is
+too fragmented for whole 2 MB pages, the kernel's `khugepaged` keeps trying to rebuild
+them anyway. Each attempt frees memory, partly by swapping out other apps' idle pages, and
+almost every attempt fails: since boot, 2,821 succeeded and 163,324 failed.
+
+**The cost so far.** Small. Over a measured hour, about 250 pages (1 MB) were read back
+from swap, and more than 7 GB of swap is still free.
+
+**Check it**, _on the server_:
+
+```sh
+grep -E '^(pgsteal_khugepaged|pswpout|thp_collapse_alloc|thp_collapse_alloc_failed) ' /proc/vmstat
+sleep 60; grep -E '^(pgsteal_khugepaged|pswpout|thp_collapse_alloc|thp_collapse_alloc_failed) ' /proc/vmstat
+grep AnonHugePages /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/khugepaged/defrag   # 1 = may reclaim to build huge pages
+```
+
+Rising `pgsteal_khugepaged` and `thp_collapse_alloc_failed` with a flat
+`thp_collapse_alloc` is this effect.
+
+**Options.** Neither is applied as of 2026-12-15, and the first is server-wide, so it needs
+the server owner's OK:
+
+- **Stop khugepaged from reclaiming:** `echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag`.
+  It still builds huge pages when free ones exist. It takes effect at once and lasts until
+  reboot; `echo 1` undoes it.
+- **Start Pikafish with huge pages off:** a backend change plus a restart. Searches get a
+  few percent slower.
+
+Either way, **don't restart the backend between 19:30 and 20:00 UTC**: an engine that
+starts in fragmented memory gets only part of its huge pages.
+
+### 6.2 Smaller things
+
+- **Scanners** hit the public port 3000 all day and get 404s (§3.1). The API's ports
+  listen on 127.0.0.1 only.
+- **The first read after 10 quiet minutes** starts Claude Code, which costs about 0.8 s
+  (§3.2).
+- **Conversations grow** by about 2.2k input tokens a read. Rotation at 20 reads keeps
+  that bounded, and reads 15–20 measured as fast as reads 2–14.
+
+---
+
+## 7. Capacity (measured 2026-12-14)
+
+A synthetic test on this server used Mother Claude's fake model and a separate container:
+
+- **The test:** 168 reads in 8 minutes, up to 57 a minute and 4 at once, with 0 errors.
+- **The server:** available memory never fell below 1.29 GB, CPU rose by about 14% of the
+  2 vCPUs, nothing swapped, and health and engine times stayed where they were.
+- **The container:** 67 MiB idle and 653 MiB at its peak, about 200 MiB of which was test
+  tooling. Each Claude Code process takes about 40–55 MiB.
+
+`AI_LOCAL_VISION_MAX_CONCURRENT=4` keeps the API to 4 reads at once. Real traffic so far
+has stayed far below that, at most one read at a time.
+
+---
+
+## 8. Trial record: the move from the Windows PC (2026-12-14/15)
+
+**The switch:** 19:41:44 UTC.
+
+- **The `.env`:** two lines changed, `LOCAL_CLAUDE_URL` and `LOCAL_CLAUDE_TOKEN`. The old
+  file and build are in `/opt/xiangqi-solver/backups/2026-12-14-before-server-api/`.
+- **The grouping check:** a test read landed in its own device's conversation, a new
+  device's folder listed none, and the backend logged `keeps reads apart by device`.
+
+**The same 51 reads through production**, the backend's time in seconds (median / slowest
+5%):
+
+| Read in the conversation | Windows PC (18:22 UTC) | Server (19:42 UTC) |
+| --- | --- | --- |
+| First | 5.6 / 6.0 | 4.2 / 5.2 |
+| 2–14 | 2.6 / 4.0 | 2.0 / 3.4 |
+| 15–20 | 2.7 / 2.8 | 2.1 / 2.3 |
+
+Every read on both sides was answered locally, with the same board for each image and no
+cloud fallbacks.
+
+**Real users**, as of 2026-12-15 02:52 UTC:
+
+| Read | Server, since the switch | Windows PC, before it |
+| --- | --- | --- |
+| First | 6.5 s (n=1; it started Claude Code) | median 8.8 s, slowest 5% 11.2 s |
+| Later | reads 2–14: median 4.0 s, max 6.0 s (n=13, one conversation) | median 3.6 s, slowest 5% 6.6 s |
+
+There have been no failures, fallbacks, pauses or backend restarts since the switch.
+
+**Still to do** around 19:42 UTC on 2026-12-15:
+
+- Compare real reads by position with `local-claude-reads.py`, and add the result here.
+- If the server stays, Mother Claude removes the stopped `mc-api-test-previous` container
+  and its test folder.
