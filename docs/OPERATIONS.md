@@ -347,23 +347,52 @@ from swap, and more than 7 GB of swap is still free.
 grep -E '^(pgsteal_khugepaged|pswpout|thp_collapse_alloc|thp_collapse_alloc_failed) ' /proc/vmstat
 sleep 60; grep -E '^(pgsteal_khugepaged|pswpout|thp_collapse_alloc|thp_collapse_alloc_failed) ' /proc/vmstat
 grep AnonHugePages /proc/meminfo
-cat /sys/kernel/mm/transparent_hugepage/khugepaged/defrag   # 1 = may reclaim to build huge pages
+cat /sys/kernel/mm/transparent_hugepage/khugepaged/defrag   # 1: may free memory to build huge pages
+                                                            # 0: only from free blocks (the fix)
 ```
 
 Rising `pgsteal_khugepaged` and `thp_collapse_alloc_failed` with a flat
-`thp_collapse_alloc` is this effect.
+`thp_collapse_alloc` is this effect. With the fix in place, `pgsteal_khugepaged` stays
+flat. `thp_collapse_alloc_failed` still rises, but a failed try now costs nothing.
 
-**Options.** Neither is applied as of 2026-12-15, and the first is server-wide, so it needs
-the server owner's OK:
+**The fix: applied 2026-12-15 03:09 UTC, with the server owner's OK.**
 
-- **Stop khugepaged from reclaiming:** `echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag`.
-  It still builds huge pages when free ones exist. It takes effect at once and lasts until
-  reboot; `echo 1` undoes it.
-- **Start Pikafish with huge pages off:** a backend change plus a restart. Searches get a
-  few percent slower.
+```sh
+echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag   # undo: echo 1 > …
+```
 
-Either way, **don't restart the backend between 19:30 and 20:00 UTC**: an engine that
-starts in fragmented memory gets only part of its huge pages.
+- **What it changes:** khugepaged now builds huge pages only from 2 MB blocks that are
+  already free, so it no longer frees memory or swaps anything out to make them.
+- **What it leaves alone:** THP `enabled` and fault-time `defrag` stay `madvise`, so
+  Pikafish still asks for huge pages when it starts. An engine start can still cause one
+  short burst of reclaim.
+- **The hour after:** khugepaged freed nothing and nothing was swapped out. Before, it had
+  been freeing about 89 MB and swapping out about 11 MB an hour. Swap stayed at 821 MB,
+  and Pikafish kept its 158 MB of huge pages. khugepaged still tried about 80 times an
+  hour, all of them failures that cost nothing.
+
+**Not yet permanent.** The setting goes back to `1` at reboot. Once a nightly backup has
+passed without the creep, keep it across reboots with:
+
+```sh
+echo 'w /sys/kernel/mm/transparent_hugepage/khugepaged/defrag - - - - 0' > /etc/tmpfiles.d/khugepaged-defrag.conf
+```
+
+**Trade-offs:**
+
+- **The engine:** the part of Pikafish's memory that isn't already huge pages (36 MB of
+  194 MB now) stays on normal pages until free 2 MB blocks turn up, so searches are at
+  most a few percent slower on that part. Moves are timed, so users don't see it.
+- **Server-wide:** the setting applies to every program that asks for huge pages; today
+  that is only Pikafish.
+- **Existing swap:** swap already in use isn't given back until the programs it belongs to
+  touch those pages again.
+
+**The alternative**, if the server-wide setting ever has to go: start Pikafish with huge
+pages off. That's a backend change plus a restart, and searches get a few percent slower.
+
+Still, **don't restart the backend between 19:30 and 20:00 UTC**. An engine that starts
+in fragmented memory gets only part of its huge pages, and now keeps it that way.
 
 ### 6.2 Smaller things
 
