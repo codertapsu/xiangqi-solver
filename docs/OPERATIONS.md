@@ -63,7 +63,7 @@ One look at everything the watcher (§4) checks, printed, changing nothing:
 
 ```sh
 python3 -I apps/backend/scripts/ops/watch-local-claude.py --once
-#   HOST health=200 avail=1939MB swap=819MB load=0.04 container='true false 0'
+#   HOST health=200 avail=1890MB swap=708MB load=0.39 container='true false 0' claude='ready (6 d 22 h left)'
 ```
 
 The same by hand, _on the server_:
@@ -72,6 +72,7 @@ The same by hand, _on the server_:
 ssh root@103.157.205.175
 curl -s -o /dev/null -w '%{http_code} in %{time_total}s\n' http://127.0.0.1:3000/api/health
 docker exec mc-api-test mother-claude-server status   # never prints a secret
+docker exec mc-api-test mother-claude-server status --check >/dev/null; echo "exit $?"   # 0 = ready
 docker stats --no-stream mc-api-test
 free -m
 ```
@@ -80,8 +81,11 @@ free -m
 
 - **Health:** `200` in a few milliseconds.
 - **Status:** shows `Claude Code: signed in` and `running on 127.0.0.1:5612, a key is set,
-  clients grouped by: header`. It also says `no time recorded` under *Claude sign-in*; reads
-  work regardless.
+  clients grouped by: header`. Under *Claude sign-in* it shows how long the current sign-in
+  lasts, when it knows (`no time recorded` otherwise; reads work regardless).
+- **`status --check`:** exits 0. It exits 1 and names the problem on stderr (`not ready: …`)
+  when Claude Code is signed out or its sign-in's time has ended, when Claude refused the
+  last turn (§3.4), or when the API is down or has no key. It costs no plan usage.
 - **The container:** well under its 1 GiB, about 67 MiB idle and about 130 MiB with a
   conversation open, and `true false 0` in the watcher's `HOST` line (running, not
   restarting, no restarts).
@@ -99,6 +103,33 @@ ssh root@103.157.205.175 'python3 -I - status /root/mc-api-test/api-key' \
 
 The `.env` is read at startup, so a changed file means nothing until a restart. The
 backend's startup line says what it actually uses (§3.1).
+
+**A test read.** `status --check` reports what the server saw on its last turn. It doesn't
+ask Anthropic, so only a read proves that Claude answers.
+
+1. **Send a board screenshot through production as a test device.** Use one the backend
+   hasn't seen since its last restart, because it caches results by image.
+
+   ```sh
+   curl -s -H 'x-device-id: probe-local-vision-20261216' \
+     -F 'screenshot=@board.jpg;type=image/jpeg' \
+     http://103.157.205.175:3000/api/analysis/extract
+   # want "vision":{"provider":"local-claude","ok":true} and the right FEN
+   ```
+
+2. **Delete the test device's conversation, _on the server_.** The folder is
+   `xiangqi-solver/<device>/<date>`, with the date in Vietnam time. A brand-new folder
+   should list nothing. If it lists the test conversation, reads aren't kept apart by
+   device: `status` must say `clients grouped by: header` (see `ALERT GROUPING`, §4).
+
+   ```sh
+   KEY=$(cat /root/mc-api-test/api-key)
+   F=xiangqi-solver/probe-local-vision-20261216/2026-12-16
+   curl -s -H "Authorization: Bearer $KEY" -H "X-Client-Id: $F" 'http://127.0.0.1:5612/v1/conversations?limit=5'
+   curl -s -H "Authorization: Bearer $KEY" -H "X-Client-Id: xiangqi-solver/probe-empty-$(date +%s)/2026-12-16" \
+     'http://127.0.0.1:5612/v1/conversations?limit=5'   # a brand-new folder: want "data":[]
+   curl -s -X DELETE -H "Authorization: Bearer $KEY" -H "X-Client-Id: $F" http://127.0.0.1:5612/v1/conversations/<id>
+   ```
 
 ---
 
@@ -199,26 +230,53 @@ Restarts, updates and sign-in go through Mother Claude (§1).
 - **What happens:** reads fail with `claude_login_required`. The backend pauses local
   reads and serves everyone from the cloud provider, so users still get boards while the
   cloud bill grows.
-- **The fix:** sign in again inside the container. Its status points to
-  `mother-claude-server login`, and Mother Claude's docs cover the rest.
+- **The planned end:** a browser sign-in lasts as long as was chosen at login. `status`
+  shows its end and the time left (the watcher's `HOST` line too, §4), and at that time the
+  server signs itself out. Sign in again before then.
+- **The fix:** sign in again inside the container. Mother Claude's docs cover the choices,
+  such as a browser sign-in for a chosen time, or a token from `claude setup-token`, which
+  lasts a year.
+
+  ```sh
+  ssh -t root@103.157.205.175 docker exec -it mc-api-test mother-claude-server login
+  ```
+
 - **After that:** nothing else is needed. Within 5 minutes one read tries the API again,
   and the first answer resumes local reads.
 
 **When the Claude plan itself can't be used** (first seen 2026-12-16 12:36 UTC):
 
-- **What happens:** reads fail in about 1.3 s with HTTP 500 `api_error` and no
-  `errorCode`, and the message is Claude Code's own: `Claude Code can't use your Claude
-  subscription, usually because a payment is past due · Pay or renew at
-  https://claude.ai/settings/billing …`. The container's log shows `plan usage read
-  failed`.
-- **What doesn't show it:** `mother-claude-server status` still says `signed in`, because
-  the sign-in is fine and the plan behind it isn't.
+- **What happens:** Anthropic refuses the account's turns although the sign-in is valid.
+  On 2026-12-16 the refusal was `oauth_org_not_allowed`. Reads fail in about 1.3 s with
+  HTTP 403 `permission_error` and no `errorCode`, in Claude Code's own words: `Claude Code
+  can't use your Claude subscription, usually because a payment is past due · Pay or renew
+  at https://claude.ai/settings/billing …`. Before Mother Claude's 2026-12-16 update, the
+  same refusal came as 500 `api_error`. The container's log shows `plan usage read failed`.
+- **What shows it:** `mother-claude-server status` prints `Claude refused its last turn at
+  … (kind): …`, and `status --check` exits 1 until a turn works, so the watcher stops with
+  `ALERT CLAUDE` (§4). The sign-in line still says `signed in`, because the sign-in itself
+  is fine.
+- **The limit:** the server keeps only the refusal it saw on its last turn, in memory. A
+  restart of the container forgets it, and with no reads the server can't know of a refusal
+  that has started since. A test read (§2) is the live check.
 - **Users:** as with a sign-out, the backend pauses local reads and the cloud provider
   answers instead.
 - **The fix:** pay or renew the plan of the account the container is signed in to, at
-  claude.ai → Settings → Billing, or sign the container in with another account.
+  claude.ai → Settings → Billing, or sign the container in with another account (the
+  `login` command above).
 - **After that:** nothing else is needed. Within 5 minutes the next read tries again, and
   `Local vision answers again …` in the log means it's back.
+
+**Claude's other refusals** keep Claude Code's words, carry no `errorCode`, and are never
+retried by the backend:
+
+| Answer | Cases | The backend |
+| --- | --- | --- |
+| 401 `authentication_error`, 402 `billing_error`, 403 `permission_error` | Credentials, billing, account | "Unavailable": pauses local reads at once |
+| 400 `invalid_request_error` | A request Claude can't take, such as an image | Counted with timeouts: pauses on the third in a row |
+| 429 `rate_limit_error`, 529 `overloaded_error`, 404 `not_found_error`, 500 `api_error` | The plan's limit, overload, an unknown model, everything else | Pauses local reads at once |
+
+A pause lasts 60 s and doubles up to 5 minutes; then one read tries again.
 
 ---
 
@@ -236,8 +294,9 @@ python3 -I apps/backend/scripts/ops/watch-local-claude.py --once           # one
 
 - **Every minute:** only the backend's **new** log lines since its last look, out and
   error logs (§3.1).
-- **Every 5 minutes:** the health endpoint, available memory, swap, load, and the
-  container's state.
+- **Every 5 minutes:** the health endpoint, available memory, swap, load, the
+  container's state, and Mother Claude's `status --check` (§2), with the sign-in's time
+  left. The check is skipped while the container is down.
 
 **Where it writes:**
 
@@ -268,14 +327,14 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | `READ <time> <ms> <conversation> <serverTiming>` | One answered read: when, the backend's time, the conversation's hash, and §3.2's breakdown. |
 | `ROTATION …` | A conversation reached 20 reads and was deleted, as intended. |
 | `GROUPING …` / `GATE …` | The grouping check's and the pause's ordinary log lines. |
-| `HOST health=… avail=…MB swap=…MB load=… container='running restarting restarts'` | The 5-minute server check. `container='true false 0'` is good. |
+| `HOST health=… avail=…MB swap=…MB load=… container='running restarting restarts' claude='…'` | The 5-minute server check. `container='true false 0'` and `claude='ready (… left)'` are good; the time left is the sign-in's (§3.4). |
 | `WATCH …` | The watcher itself couldn't reach the server (SSH timeout, no answer). It tries again a minute later. |
 | `ALERT …` | Needs a look (below). |
 
 | Alert | Means | First step |
 | --- | --- | --- |
 | `ALERT FALLBACK` | A read went to the cloud provider | Read the reason in the line. One timeout is usually a cold start. Repeats mean §3.4 or the container. |
-| `ALERT FAILURE` | `Local Claude failure` in the error log | `errorCode` names it: `claude_login_required` is §3.4; `api_key_required` / `invalid_api_key` means the key and token differ (§2); a timeout means slow or stuck. A 500 `api_error` saying Claude Code *can't use your Claude subscription* is the plan's billing (§3.4). |
+| `ALERT FAILURE` | `Local Claude failure` in the error log | `errorCode` names it: `claude_login_required` is §3.4; `api_key_required` / `invalid_api_key` means the key and token differ (§2); a timeout means slow or stuck. Without a code, the status and words are Claude's own (§3.4): a 403 `permission_error` (a 500 `api_error` before 2026-12-16) saying Claude Code *can't use your Claude subscription* is the plan. |
 | `ALERT GATE` | The backend paused local reads after a failure | Same as above. It resumes by itself once the API answers. |
 | `ALERT GROUPING` | Reads aren't kept apart by device, or the check couldn't run | `mother-claude-server status` must say `clients grouped by: header`. Otherwise ask Mother Claude. |
 | `ALERT RESTART` | The backend restarted | Expected after a deploy or switch. Otherwise check the error log for a crash. |
@@ -283,6 +342,7 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | `ALERT HEALTH` | `/api/health` didn't answer 200 | `pm2 logs xiangqi-backend`; is the process up? |
 | `ALERT MEMORY` | Under 800 MB available | `free -m`, `docker stats --no-stream`. Don't stop other apps. |
 | `ALERT CONTAINER` | The API's container isn't running, or is restarting | `docker ps -a`, then Mother Claude. Reads are already going to the cloud. |
+| `ALERT CLAUDE` | `status --check` says not ready, or couldn't run | The line gives Mother Claude's reason. Signed out or the sign-in's time ended: sign in again (§3.4). Claude refused the last turn: §3.4. The API down or without a key: Mother Claude. It holds until fixed, so a restarted watcher stops again at its first check. |
 
 **What it doesn't do:**
 
@@ -491,6 +551,12 @@ backend's time in seconds (median / slowest 5%):
 **After the trial, 2026-12-16 12:36 UTC:** the server's Claude plan stopped accepting
 reads: *payment past due*, §3.4. The cloud fallback took over. At the time the Windows
 PC's tunnel was offline (`ERR_NGROK_3200`), so switching back wasn't an option either.
+
+- **Fixed at 13:50 UTC:** the server was signed in with another account.
+- **13:53 UTC:** a test read (§2) was answered locally in 3.2 s, and the backend logged
+  `Local vision answers again`.
+- **What changed in Mother Claude:** its update the same day reports such refusals as 403
+  and shows them in `status`. Before that, `status` gave no sign of them.
 
 **About the watcher.** It stopped running the evening of 2026-12-15, when the Mac lost
 its network (its log shows `WATCH … Network is unreachable` from 17:03 UTC). The server's
