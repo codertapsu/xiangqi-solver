@@ -204,6 +204,22 @@ Restarts, updates and sign-in go through Mother Claude (§1).
 - **After that:** nothing else is needed. Within 5 minutes one read tries the API again,
   and the first answer resumes local reads.
 
+**When the Claude plan itself can't be used** (first seen 2026-12-16 12:36 UTC):
+
+- **What happens:** reads fail in about 1.3 s with HTTP 500 `api_error` and no
+  `errorCode`, and the message is Claude Code's own: `Claude Code can't use your Claude
+  subscription, usually because a payment is past due · Pay or renew at
+  https://claude.ai/settings/billing …`. The container's log shows `plan usage read
+  failed`.
+- **What doesn't show it:** `mother-claude-server status` still says `signed in`, because
+  the sign-in is fine and the plan behind it isn't.
+- **Users:** as with a sign-out, the backend pauses local reads and the cloud provider
+  answers instead.
+- **The fix:** pay or renew the plan of the account the container is signed in to, at
+  claude.ai → Settings → Billing, or sign the container in with another account.
+- **After that:** nothing else is needed. Within 5 minutes the next read tries again, and
+  `Local vision answers again …` in the log means it's back.
+
 ---
 
 ## 4. The watcher: `watch-local-claude.py`
@@ -259,7 +275,7 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | Alert | Means | First step |
 | --- | --- | --- |
 | `ALERT FALLBACK` | A read went to the cloud provider | Read the reason in the line. One timeout is usually a cold start. Repeats mean §3.4 or the container. |
-| `ALERT FAILURE` | `Local Claude failure` in the error log | `errorCode` names it: `claude_login_required` is §3.4; `api_key_required` / `invalid_api_key` means the key and token differ (§2); a timeout means slow or stuck. |
+| `ALERT FAILURE` | `Local Claude failure` in the error log | `errorCode` names it: `claude_login_required` is §3.4; `api_key_required` / `invalid_api_key` means the key and token differ (§2); a timeout means slow or stuck. A 500 `api_error` saying Claude Code *can't use your Claude subscription* is the plan's billing (§3.4). |
 | `ALERT GATE` | The backend paused local reads after a failure | Same as above. It resumes by itself once the API answers. |
 | `ALERT GROUPING` | Reads aren't kept apart by device, or the check couldn't run | `mother-claude-server status` must say `clients grouped by: header`. Otherwise ask Mother Claude. |
 | `ALERT RESTART` | The backend restarted | Expected after a deploy or switch. Otherwise check the error log for a crash. |
@@ -377,12 +393,18 @@ echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag   # undo: echo 1 
   and Pikafish kept its 158 MB of huge pages. khugepaged still tried about 80 times an
   hour, all of them failures that cost nothing.
 
-**Not yet permanent.** The setting goes back to `1` at reboot. Once a nightly backup has
-passed without the creep, keep it across reboots with:
+**Through the 2026-12-15 backup it held.** Swap even fell, from 743 to 728 MB. The only
+swap-out was a 2 MB burst during the backup itself, and the creep that followed earlier
+backups for hours never came. khugepaged freed nothing. Swap was down to 709 MB the
+next day.
 
-```sh
-echo 'w /sys/kernel/mm/transparent_hugepage/khugepaged/defrag - - - - 0' > /etc/tmpfiles.d/khugepaged-defrag.conf
+**Kept across reboots since 2026-12-16** by `/etc/tmpfiles.d/khugepaged-defrag.conf`:
+
 ```
+w /sys/kernel/mm/transparent_hugepage/khugepaged/defrag - - - - 0
+```
+
+To undo it for good, delete that file and `echo 1` into the setting.
 
 **Trade-offs:**
 
@@ -447,19 +469,29 @@ has stayed far below that, at most one read at a time.
 Every read on both sides was answered locally, with the same board for each image and no
 cloud fallbacks.
 
-**Real users**, as of 2026-12-15 04:10 UTC (23 reads in 2 conversations):
+**Real users over the whole trial**, 2026-12-14 19:48 to 2026-12-15 19:42 UTC, the
+backend's time in seconds (median / slowest 5%):
 
-| Read | Server, since the switch | Windows PC, before it |
-| --- | --- | --- |
-| First | median 5.8 s, max 6.5 s (n=2) | median 8.8 s, slowest 5% 11.2 s |
-| Later | reads 2–14: median 3.8 s, max 6.0 s (n=15); reads 15–20: median 3.1 s, max 6.6 s (n=6) | median 3.6 s, slowest 5% 6.6 s |
+| Read in the conversation | Windows PC, before the switch (n) | Server, the trial (n) | Server without the one slow user (n) |
+| --- | --- | --- | --- |
+| First | 8.8 / 11.2 (11) | 6.4 / 23.8 (7) | 6.0 / 8.3 (6) |
+| 2–14 | 3.7 / 6.6 (69) | 3.2 / 8.9 (65) | 3.2 / 6.2 (61) |
+| 15–20 | 3.6 / 6.2 (20) | 3.1 / 4.2 (24) | 3.1 / 4.2 (24) |
 
+- **Results:** 96 answered reads, with no failures, no cloud fallbacks, no pauses and no
+  backend restarts. Four conversations reached 20 reads and started fresh, as designed.
+- **The one slow user:** a single user's reads (23.8 s, then 5–9 s) spent nearly all
+  their time in `gen`, so Claude was writing long answers for those boards. Their
+  `mc`, `open` and `ttft` were normal, as were the image size and settings.
 - **The 6.6 s read:** a conversation picking up again after 33 idle minutes (§3.2).
-- **Rotation:** the first real rotation, at 20 reads, happened at 03:13:39 and worked.
-- **Problems:** no failures, fallbacks, pauses or backend restarts since the switch.
+- **Verdict:** production stays on the server's API. The stopped `mc-api-test-previous`
+  container and Mother Claude's test folder are Mother Claude's to remove. The Windows
+  fallback is the `.env` backup (§5), which they don't affect.
 
-**Still to do** around 19:42 UTC on 2026-12-15:
+**After the trial, 2026-12-16 12:36 UTC:** the server's Claude plan stopped accepting
+reads: *payment past due*, §3.4. The cloud fallback took over. At the time the Windows
+PC's tunnel was offline (`ERR_NGROK_3200`), so switching back wasn't an option either.
 
-- Compare real reads by position with `local-claude-reads.py`, and add the result here.
-- If the server stays, Mother Claude removes the stopped `mc-api-test-previous` container
-  and its test folder.
+**About the watcher.** It stopped running the evening of 2026-12-15, when the Mac lost
+its network (its log shows `WATCH … Network is unreachable` from 17:03 UTC). The server's
+own logs cover the gap.
