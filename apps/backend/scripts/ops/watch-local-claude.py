@@ -2,9 +2,11 @@
 """Watch production's Local Claude reads and the server they run on. Read-only.
 
 Every minute it reads the backend's new PM2 log lines (out and error) over SSH.
-Every 5 minutes it also checks the health endpoint, free memory and the Claude
-API's container. Each finding is a line in watch.log, and the place it got to in
-the logs is kept in watch.state.json, so the next run carries on from there.
+Every 5 minutes it also checks the health endpoint, free memory, the Claude
+API's container and Mother Claude's own `status --check` (signed in, no refusal
+on the last turn, API up with a key). Each finding is a line in watch.log, and
+the place it got to in the logs is kept in watch.state.json, so the next run
+carries on from there.
 It stops at the first ALERT (printing the alert lines) or after --minutes, and
 it never changes anything on the server.
 
@@ -98,13 +100,31 @@ if host:
     state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}",
                             container], capture_output=True, text=True).stdout.strip()
     load = open("/proc/loadavg").read().split()[0]
-    print("HOST", f"health={code} avail={avail}MB swap={swap}MB load={load} container={state!r}")
+    # Mother Claude's own readiness: signed in, no refusal on its last turn, API up
+    # with a key. No model call and no plan usage. 0 = ready, 1 = not ready (the
+    # reasons on stderr), 2 = the command could not run. Skipped while the container
+    # is down, which ALERT CONTAINER already reports.
+    claude, why = "-", None
+    if state.startswith("true false"):
+        try:
+            c = subprocess.run(["docker", "exec", container, "mother-claude-server", "status", "--check"],
+                               capture_output=True, text=True, timeout=30)
+            rc, out, err = c.returncode, c.stdout, c.stderr
+        except subprocess.TimeoutExpired:
+            rc, out, err = "timeout", "", ""
+        left = re.search(r"\(([^()]*\bleft)\)", out)
+        claude = ("ready" if rc == 0 else "NOT-READY") + (f" ({left.group(1)})" if left else "")
+        if rc != 0:
+            why = f"status --check exit {rc}: " + (" ".join(err.split()) or "no reason given")
+    print("HOST", f"health={code} avail={avail}MB swap={swap}MB load={load} container={state!r} claude={claude!r}")
     if code != 200:
         print("ALERT HEALTH", code)
     if avail < LOW_MB:
         print("ALERT MEMORY", f"{avail} MB available")
     if not state.startswith("true false"):
         print("ALERT CONTAINER", repr(state))
+    if why:
+        print("ALERT CLAUDE", re.sub(r"[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}", "<email>", why)[:300])
 print("OFFSETS", out_new, err_new)
 '''.replace("LOW_MB", str(LOW_MEMORY_MB))
 
