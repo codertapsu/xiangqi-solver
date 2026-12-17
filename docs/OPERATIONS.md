@@ -16,7 +16,8 @@ server_.
 
 Since **2026-12-14 19:41:44 UTC**, production reads boards with a Claude API that runs on
 the backend's own server. Before that, the same API ran on the operator's Windows PC
-behind an ngrok tunnel.
+behind an ngrok tunnel. That one was stopped on 2026-12-16 and the PC turned off, so when
+the server's API can't answer, only the cloud provider does (§5).
 
 ```
 app ──HTTP──▶ backend (PM2 "xiangqi-backend", public port 3000)
@@ -82,10 +83,13 @@ free -m
 - **Health:** `200` in a few milliseconds.
 - **Status:** shows `Claude Code: signed in` and `running on 127.0.0.1:5612, a key is set,
   clients grouped by: header`. Under *Claude sign-in* it shows how long the current sign-in
-  lasts, when it knows (`no time recorded` otherwise; reads work regardless).
+  lasts, when it knows (`no time recorded` otherwise; reads work regardless). Since Mother
+  Claude 0.20.0 it also shows when Claude Code's own sign-in ends; the server signs out at
+  the earlier of the two.
 - **`status --check`:** exits 0. It exits 1 and names the problem on stderr (`not ready: …`)
-  when Claude Code is signed out or its sign-in's time has ended, when Claude refused the
-  last turn (§3.4), or when the API is down or has no key. It costs no plan usage.
+  when Claude Code is signed out or its sign-in's time has ended, when a turn couldn't sign
+  in (until a new `login` or a turn that works), when Claude refused the last turn (§3.4),
+  or when the API is down or has no key. It costs no plan usage.
 - **The container:** well under its 1 GiB, about 67 MiB idle and about 130 MiB with a
   conversation open, and `true false 0` in the watcher's `HOST` line (running, not
   restarting, no restarts).
@@ -366,8 +370,13 @@ pgrep -fl watch-local-claude.py                              # is it running?
 It never prints a key, only its fingerprint, and it keeps the file's mode and owner. It
 doesn't restart anything.
 
-**Back to the Windows PC** (when the server's API is at fault). Its settings were saved
-before the move:
+**Back to the Windows PC** (when the server's API is at fault). **Not available since
+2026-12-16:** the Windows PC's API is stopped and the PC is off. This works again only once
+its API, key and tunnel are running as before. Until then the cloud provider answers when
+the server's API fails, and a bad update of the server's API is rolled back by Mother
+Claude, which keeps the previous version as the stopped `mc-api-test-previous` container.
+
+Its settings were saved before the move:
 
 ```sh
 ssh root@103.157.205.175 'python3 -I - revert /opt/xiangqi-solver/backups/2026-12-14-before-server-api/.env' \
@@ -546,7 +555,8 @@ backend's time in seconds (median / slowest 5%):
 - **The 6.6 s read:** a conversation picking up again after 33 idle minutes (§3.2).
 - **Verdict:** production stays on the server's API. The stopped `mc-api-test-previous`
   container and Mother Claude's test folder are Mother Claude's to remove. The Windows
-  fallback is the `.env` backup (§5), which they don't affect.
+  fallback was the `.env` backup (§5), which they don't affect. The Windows PC's API was
+  stopped on 2026-12-16.
 
 **After the trial, 2026-12-16 12:36 UTC:** the server's Claude plan stopped accepting
 reads: *payment past due*, §3.4. The cloud fallback took over. At the time the Windows
