@@ -29,6 +29,8 @@ export interface AppConfig {
     localVisionDevices: 'allowlist' | 'all';
     /** Reads in flight on the bridge at once; past it, reads go to `provider`. */
     localVisionMaxConcurrent: number;
+    /** Wait for the bridge this long, then ask `provider` too and use the first answer. 0 = off. */
+    localVisionHedgeMs: number;
     /** Codex HTTP bridge used for device-gated Local Codex vision. */
     localCodexUrl: string;
     localCodexToken: string;
@@ -160,6 +162,7 @@ export function configuration(): { app: AppConfig } {
       localVisionProvider: env.AI_LOCAL_VISION_PROVIDER,
       localVisionDevices: env.AI_LOCAL_VISION_DEVICES,
       localVisionMaxConcurrent: env.AI_LOCAL_VISION_MAX_CONCURRENT,
+      localVisionHedgeMs: env.AI_LOCAL_VISION_HEDGE_MS,
       localClaudeUrl: env.LOCAL_CLAUDE_URL,
       localClaudeToken: env.LOCAL_CLAUDE_TOKEN,
       localClaudeModel: env.LOCAL_CLAUDE_MODEL,

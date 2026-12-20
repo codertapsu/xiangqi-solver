@@ -93,6 +93,10 @@ export const envSchema = z.object({
   // AI_LOCAL_VISION_MAX_CONCURRENT reads in flight (see LocalVisionGate).
   AI_LOCAL_VISION_DEVICES: z.enum(['allowlist', 'all']).default('allowlist'),
   AI_LOCAL_VISION_MAX_CONCURRENT: intFromEnv(4, 1, 64),
+  // How long a read waits for the bridge's answer before it ALSO asks
+  // AI_PROVIDER, then uses whichever read succeeds first (AiService's hedge).
+  // 0 = no hedge: the cloud provider reads only after the bridge fails.
+  AI_LOCAL_VISION_HEDGE_MS: intFromEnv(0, 0, 600_000),
   // Device-gated Local Claude: Mother Claude's Claude API (POST /v1/messages on
   // its HTTP API server). A blank model uses the server's default model; a
   // blank effort leaves output_config out. The default URL is the server's

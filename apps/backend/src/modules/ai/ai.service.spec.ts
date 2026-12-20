@@ -767,3 +767,293 @@ describe('AiService Local Codex device routing', () => {
     expect(outcome.providerName).toBe('apikeyfun');
   });
 });
+
+describe('AiService hedge (AI_LOCAL_VISION_HEDGE_MS)', () => {
+  const board = (warning: string): ExtractBoardStateResult => ({
+    boardDetected: true,
+    sideToMove: 'red',
+    confidence: 0.9,
+    pieces: [
+      { color: 'red', type: 'king', file: 4, rank: 0 },
+      { color: 'black', type: 'king', file: 4, rank: 9 },
+    ],
+    warnings: [warning],
+  });
+
+  /** A provider whose reads end only when the test says so, in the order they started. */
+  function controlled(name: string) {
+    const reads: { resolve: (r: ExtractBoardStateResult) => void; reject: (e: unknown) => void }[] =
+      [];
+    return {
+      name,
+      get calls(): number {
+        return reads.length;
+      },
+      extractBoardState(): Promise<ExtractBoardStateResult> {
+        return new Promise((resolve, reject) => reads.push({ resolve, reject }));
+      },
+      answer(read = 0): void {
+        reads[read].resolve(board(`from ${name}`));
+      },
+      fail(err: unknown, read = 0): void {
+        reads[read].reject(err);
+      },
+      /** An answer, but not a usable board: no board found. */
+      noBoard(read = 0): void {
+        reads[read].resolve({
+          boardDetected: false,
+          sideToMove: 'unknown',
+          confidence: 0.1,
+          pieces: [],
+          warnings: [`no board from ${name}`],
+        });
+      },
+    };
+  }
+
+  function setup(options: { hedgeMs?: number; allowed?: boolean; maxConcurrent?: number } = {}) {
+    const claude = controlled('local-claude');
+    const standard = controlled('apikeyfun');
+    const config = buildConfig({
+      provider: 'apikeyfun',
+      providerEnforce: true,
+      localVisionProvider: 'claude',
+      localVisionDevices: 'all',
+      ...(options.hedgeMs !== undefined ? { localVisionHedgeMs: options.hedgeMs } : {}),
+      ...(options.maxConcurrent ? { localVisionMaxConcurrent: options.maxConcurrent } : {}),
+    });
+    const service = new AiService(
+      config,
+      identityPreprocess,
+      {} as MockVisionProvider,
+      {} as GeminiVisionProvider,
+      {} as OpenAiVisionProvider,
+      standard as unknown as ApikeyFunVisionProvider,
+      unusedLocalProvider,
+      claude as unknown as LocalClaudeVisionProvider,
+      {
+        isAllowlisted: async () => options.allowed ?? false,
+      } as unknown as LocalCodexVisionAllowlist,
+      new LocalVisionGate(config),
+    );
+    return { service, claude, standard };
+  }
+
+  let screenshots = 0;
+  /** A new screenshot each time, so neither the cache nor single-flight joins two reads. */
+  const read = (service: AiService) =>
+    service.extractBoardStateForRequest(
+      { imageBuffer: Buffer.from(`hedge-${++screenshots}`), mimeType: 'image/png' },
+      undefined,
+      { deviceId: 'device-anyone' },
+    );
+  /** Lets the reads already started run their next steps, without moving the clock. */
+  const settle = () => jest.advanceTimersByTimeAsync(0);
+
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('asks the cloud provider too once the bridge is late, and answers with the first board', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+
+    await jest.advanceTimersByTimeAsync(11_999);
+    expect(claude.calls).toBe(1);
+    expect(standard.calls).toBe(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(standard.calls).toBe(1);
+
+    standard.answer();
+    const result = await outcome;
+    expect(result.providerName).toBe('apikeyfun');
+    expect(result.fallbackFrom).toBe('local-claude');
+    // No note for a device that is not the operator's: it just gets its board.
+    expect(result.result.warnings).toEqual(['from apikeyfun']);
+  });
+
+  it('keeps the bridge’s board when it comes before the cloud’s', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    expect(standard.calls).toBe(1);
+
+    claude.answer();
+    const result = await outcome;
+    expect(result.providerName).toBe('local-claude');
+    expect(result.fallbackFrom).toBeUndefined();
+    expect(result.result.warnings).toEqual(['from local-claude']);
+    standard.answer();
+  });
+
+  it('never asks the cloud provider when the bridge answers in time', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(5_000);
+    claude.answer();
+
+    expect((await outcome).providerName).toBe('local-claude');
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(standard.calls).toBe(0);
+  });
+
+  it('waits for the bridge alone when the hedge is off, the default', async () => {
+    const { service, claude, standard } = setup();
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(standard.calls).toBe(0);
+
+    claude.answer();
+    expect((await outcome).providerName).toBe('local-claude');
+  });
+
+  it('uses the cloud read already running when the bridge then fails', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000, allowed: true });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    claude.fail(new Error('bridge unavailable'));
+    await settle();
+    standard.answer();
+
+    const result = await outcome;
+    expect(result.providerName).toBe('apikeyfun');
+    expect(result.fallbackFrom).toBe('local-claude');
+    expect(result.result.warnings).toEqual([
+      'from apikeyfun',
+      'Local Claude vision was unavailable; used apikeyfun instead.',
+    ]);
+    // The read already running is the fallback: the cloud provider is not asked twice.
+    expect(standard.calls).toBe(1);
+  });
+
+  it('waits for the bridge when the cloud read fails first', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.fail(new Error('cloud down'));
+    await settle();
+    claude.answer();
+
+    expect((await outcome).providerName).toBe('local-claude');
+  });
+
+  it('throws the cloud provider’s error when both reads fail', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    const rejected = expect(outcome).rejects.toThrow('cloud down');
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.fail(new Error('cloud down'));
+    await settle();
+    claude.fail(new Error('bridge unavailable'));
+
+    await rejected;
+  });
+
+  it('waits for the bridge when the cloud quickly finds no board', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.noBoard();
+    await settle();
+    claude.answer();
+
+    const result = await outcome;
+    expect(result.providerName).toBe('local-claude');
+    expect(result.result.boardDetected).toBe(true);
+  });
+
+  it('uses the cloud’s board when the bridge finds none after the hedge began', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000, allowed: true });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    claude.noBoard();
+    await settle();
+    standard.answer();
+
+    const result = await outcome;
+    expect(result.providerName).toBe('apikeyfun');
+    expect(result.fallbackFrom).toBe('local-claude');
+    expect(result.result.warnings).toEqual([
+      'from apikeyfun',
+      'Local Claude vision found no board; used apikeyfun instead.',
+    ]);
+  });
+
+  it('returns the first answer when neither reader finds a board', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.noBoard();
+    await settle();
+    claude.noBoard();
+
+    const result = await outcome;
+    expect(result.providerName).toBe('apikeyfun');
+    expect(result.result.boardDetected).toBe(false);
+    expect(result.result.warnings).toEqual(['no board from apikeyfun']);
+  });
+
+  it('returns the cloud’s answer, even without a board, when the bridge fails', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    claude.fail(new Error('bridge unavailable'));
+    await settle();
+    standard.noBoard();
+
+    const result = await outcome;
+    expect(result.providerName).toBe('apikeyfun');
+    expect(result.result.boardDetected).toBe(false);
+  });
+
+  it('tells an allowlisted device that the bridge was too slow', async () => {
+    const { service, standard } = setup({ hedgeMs: 12_000, allowed: true });
+    const outcome = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.answer();
+
+    expect((await outcome).result.warnings).toEqual([
+      'from apikeyfun',
+      'Local Claude vision was still reading after 12 s; used apikeyfun instead.',
+    ]);
+  });
+
+  it('keeps the bridge’s slot until its late read ends', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000, maxConcurrent: 1 });
+    const first = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.answer(0);
+    expect((await first).providerName).toBe('apikeyfun');
+
+    // The bridge is still reading the first screenshot and holds the only slot.
+    const second = read(service);
+    await settle();
+    expect(claude.calls).toBe(1);
+    expect(standard.calls).toBe(2);
+    standard.answer(1);
+    expect((await second).providerName).toBe('apikeyfun');
+
+    claude.answer(0);
+    await settle();
+    const third = read(service);
+    await settle();
+    expect(claude.calls).toBe(2);
+    claude.answer(1);
+    expect((await third).providerName).toBe('local-claude');
+  });
+
+  it('pauses the bridge when its late read fails, though the user already has a board', async () => {
+    const { service, claude, standard } = setup({ hedgeMs: 12_000 });
+    const first = read(service);
+    await jest.advanceTimersByTimeAsync(12_000);
+    standard.answer(0);
+    await first;
+    claude.fail(new Error('tunnel offline'));
+    await settle();
+
+    const second = read(service);
+    await settle();
+    expect(claude.calls).toBe(1);
+    standard.answer(1);
+    expect((await second).providerName).toBe('apikeyfun');
+  });
+});

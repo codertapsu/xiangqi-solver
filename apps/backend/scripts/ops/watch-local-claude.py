@@ -71,6 +71,10 @@ for raw in lines:
         print("READ", when, j.get("elapsedMs"), h(j.get("conversationId")), (j.get("serverTiming") or "")[:200])
     elif ctx == "AiService" and "falling back" in msg:
         print("ALERT FALLBACK", when, msg[:300])
+    elif ctx == "AiService" and (msg.startswith("Hedge: ") or "has not answered after" in msg or " failed after " in msg):
+        # The hedge (AI_LOCAL_VISION_HEDGE_MS): a slow read also asked the cloud.
+        # Its warnings are a failure on one side: the cloud's, or a late local one.
+        print(("ALERT HEDGE " if lvl == "WARN" else "HEDGE ") + when + " " + msg[:300])
     elif ctx == "LocalVisionGate":
         print(("ALERT GATE " if lvl == "WARN" else "GATE ") + when + " " + msg[:300])
     elif ctx == "LocalClaudeGroupingCheck":

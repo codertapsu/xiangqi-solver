@@ -7,8 +7,8 @@
 Pulls the backend's Local Claude lines from the server's PM2 logs over SSH and
 prints, for answered reads, the backend's time by position in the conversation
 (the first read, reads 2-14, reads 15-20), the Server-Timing breakdown when the
-API sends one, and every failure, cloud fallback, rotation, pause and grouping
-warning in the window. --lines also prints the lines themselves, as TSV.
+API sends one, and every failure, cloud fallback, hedge (AI_LOCAL_VISION_HEDGE_MS),
+rotation, pause and grouping warning in the window. --lines also prints the lines themselves, as TSV.
 
 Positions count from the window's start: a conversation already running at
 --from starts at 1 there, so start windows at a switch or restart for exact
@@ -59,6 +59,9 @@ for path in ("/root/.pm2/logs/xiangqi-backend-out.log", "/root/.pm2/logs/xiangqi
                                  clean(f"{why} {'timedOut ' if j.get('timedOut') else ''}{str(j.get('message', ''))[:120]}")]))
             elif ctx == "AiService" and "falling back" in msg:
                 print("\t".join(["fallback", iso, "-", "-", "-", clean(msg[:200])]))
+            elif ctx == "AiService" and (msg.startswith("Hedge: ") or "has not answered after" in msg
+                                         or " failed after " in msg):
+                print("\t".join(["hedge", iso, "-", "-", "-", clean(msg[:200])]))
             elif ctx in ("LocalVisionGate", "LocalClaudeGroupingCheck") or msg.startswith("Local Claude could not"):
                 print("\t".join([f"{ctx}:{lvl}", iso, "-", "-", "-", clean(msg[:200])]))
             elif "Starting Nest application" in msg:
@@ -124,7 +127,7 @@ def main():
             line += "\n           Server-Timing medians: " + ", ".join(parts)
         print(line)
     other = [r for r in rows if r[0] != "read"]
-    print(f"other lines: {len(other)}" + ("" if other else " (no failures, fallbacks, rotations, pauses or restarts)"))
+    print(f"other lines: {len(other)}" + ("" if other else " (no failures, fallbacks, hedges, rotations, pauses or restarts)"))
     for r in other:
         print(f"  {r[1]}  {r[0]:28s} {r[3] if r[3] != '-' else ''} {r[5] if len(r) > 5 else ''}"[:240])
 

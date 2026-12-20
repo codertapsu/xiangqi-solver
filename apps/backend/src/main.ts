@@ -81,9 +81,11 @@ async function bootstrap(): Promise<void> {
       appConfig?.ai.localVisionDevices === 'all'
         ? 'every device tries'
         : 'devices in local-codex-vision-devices.json try';
+    const hedgeMs = appConfig?.ai.localVisionHedgeMs ?? 0;
+    const hedge = hedgeMs > 0 ? `; ${appConfig?.ai.provider} is asked too after ${hedgeMs} ms` : '';
     logger.log(
       `Local vision: ${who} ${localVision} at ${bridgeUrl || 'its default URL'} first ` +
-        `(at most ${appConfig?.ai.localVisionMaxConcurrent ?? 4} reads at once).`,
+        `(at most ${appConfig?.ai.localVisionMaxConcurrent ?? 4} reads at once${hedge}).`,
     );
   }
 

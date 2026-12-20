@@ -78,6 +78,7 @@ Every variable has a safe mock default (see `.env.example`).
 | `AI_LOCAL_VISION_PROVIDER`         | `codex`                        | Which local bridge is tried first: `codex` \| `claude` \| `none`            |
 | `AI_LOCAL_VISION_DEVICES`          | `allowlist`                    | Who tries it first: `allowlist` (devices in `local-codex-vision-devices.json`) \| `all` |
 | `AI_LOCAL_VISION_MAX_CONCURRENT`   | `4`                            | Local reads in flight at once; past it, reads go to `AI_PROVIDER`           |
+| `AI_LOCAL_VISION_HEDGE_MS`         | `0`                            | Wait this long for the local bridge, then ask `AI_PROVIDER` too and use the first board; `0` = off (see below) |
 | `LOCAL_CLAUDE_URL`                 | `http://127.0.0.1:5612`        | Mother Claude HTTP API server; its Claude API (`/v1/messages`) serves the local reads |
 | `LOCAL_CLAUDE_TOKEN`               | _(empty)_                      | Bearer token: the server's key (or a Mother Claude token); needed through a tunnel |
 | `LOCAL_CLAUDE_MODEL`               | _(empty)_                      | Model or alias (`opus`, `sonnet`, `haiku`); empty uses the server's default model |
@@ -162,6 +163,35 @@ The pause is kept in memory: a restart assumes the bridge is up. Allowlisted
 devices are still told, in a warning, when their read skipped the bridge or fell
 back. With the default `allowlist`, the gate applies to the allowlisted devices'
 reads in the same way.
+
+#### The hedge: a slow local read gets a second reader
+
+Most local reads answer in a few seconds, but a hard screenshot (an angled
+photo of a real board, a cropped board, pieces under a popup) can keep the
+model thinking for a minute or more. With `AI_LOCAL_VISION_HEDGE_MS` set, a read
+that has not answered by then **also** goes to `AI_PROVIDER`, and the first
+usable board either one returns is the answer (`vision.provider` names it); a quick
+"no board here" from one of them waits for the other's. So the user waits about
+the delay plus one cloud read at worst, instead of the whole local read.
+Production uses 10 s (docs/OPERATIONS.md §9).
+
+- **Neither read is cancelled.** The local read finishes in the background:
+  its device's conversation stays whole (the next read is a quick follow-up
+  rather than a fresh start), and `LocalVisionGate` still hears how it went, so
+  a bridge that fails or keeps timing out is paused as before. The cloud read
+  is shared with any identical request in flight and its board is cached, so
+  it is left to finish too.
+- **Cost:** one extra cloud read for each read that goes past the delay. A
+  local read slower than the delay holds its slot under
+  `AI_LOCAL_VISION_MAX_CONCURRENT` until it ends.
+- **Failures:** if the local read fails after the cloud read started, the
+  running cloud read is the fallback (the cloud is not asked twice). If the cloud
+  read fails first, the local read can still answer. If both fail, the cloud
+  provider's error is returned, as without the hedge.
+- **Logs** (`AiService`): `Local Claude has not answered after 10 s; asking
+  apikeyfun too.`, then `Hedge: apikeyfun answered first, after 17.3 s; …` or
+  `Hedge: Local Claude answered first, after 14.0 s.` An allowlisted device's
+  board carries a warning when the cloud read won.
 
 #### Slow local reads and the app's 60-second limit
 
