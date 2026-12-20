@@ -50,11 +50,12 @@ them):
 | `AI_LOCAL_VISION_PROVIDER` | `claude` |
 | `AI_LOCAL_VISION_DEVICES` | `all`: every device tries the Claude API first |
 | `AI_LOCAL_VISION_MAX_CONCURRENT` | `4`: a fifth read at once goes straight to the cloud |
+| `AI_LOCAL_VISION_HEDGE_MS` | `10000`: a read the API hasn't answered in 10 s also goes to the cloud, and the first board wins (§9) |
 | `LOCAL_CLAUDE_URL` | `http://127.0.0.1:5612` |
 | `LOCAL_CLAUDE_TOKEN` | the key in `/root/mc-api-test/api-key` (compare by fingerprint, §5) |
 | `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then the device's next read starts fresh |
 | `LOCAL_CLAUDE_TIMEOUT_MS` | `180000` (the JSON endpoints cap a read at 40 s) |
-| `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `opus[1m]` / `high` / `16384` |
+| `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `opus[1m]` / `medium` (`high` until 2026-12-20, §9) / `16384` |
 
 ---
 
@@ -149,6 +150,7 @@ pm2 logs xiangqi-backend --lines 50        # live; Ctrl-C stops. Always name the
                                            # without it you get every PM2 app on the server.
 grep -a "Local Claude" /root/.pm2/logs/xiangqi-backend-out.log | tail -n 20
 grep -a "falling back" /root/.pm2/logs/xiangqi-backend-out.log | tail -n 5
+grep -a -E "Hedge: |has not answered after" /root/.pm2/logs/xiangqi-backend-out.log | tail -n 10
 tail -n 20 /root/.pm2/logs/xiangqi-backend-error.log
 tail -f "/opt/xiangqi-solver/apps/backend/logs/$(date -u +%F).log"   # warnings + errors, per UTC day
 ```
@@ -159,14 +161,18 @@ so `less -R` shows them cleanly.
 
 | Line | Meaning |
 | --- | --- |
-| `Local vision: every device tries claude at http://127.0.0.1:5612 first (at most 4 reads at once).` | Startup: the API the backend really uses. |
+| `Local vision: every device tries claude at http://127.0.0.1:5612 first (at most 4 reads at once; apikeyfun is asked too after 10000 ms).` | Startup: the API the backend really uses, and the hedge's delay. |
 | `Starting Nest application` | The backend (re)started. |
 | `Local Claude request started: {…}` | A read is going out: model, effort, image bytes, timeout. |
 | `Local Claude request completed: {…}` | Answered. `elapsedMs` is the backend's time from request to parsed board; `serverTiming` is where the API spent it (§3.2). |
 | `Local Claude conversation <id> holds 20 reads; starting the folder's next one fresh.` | Rotation. Expected after every 20 reads of a device's day. |
 | `[LocalClaudeGroupingCheck] …` | The grouping check (README → *The grouping is checked*). `keeps reads apart by device` is good; a **WARN** means every device shares one conversation. |
 | `[LocalVisionGate] Local vision failed (…); reads go to the cloud provider for N s …` | Paused after a failure. `Local vision answers again after …` means it resumed. |
-| `[AiService] Vision extraction via "local-claude" failed; falling back to "…": …` | That read went to the cloud provider. |
+| `[AiService] Vision extraction via "local-claude" failed; falling back to "…": …` | That read went to the cloud provider. With `, which is already reading` it failed after the hedge had started (below). |
+| `[AiService] Local Claude has not answered after 10 s; asking apikeyfun too.` | The hedge (§9): the cloud provider reads the same screenshot too. |
+| `[AiService] Hedge: apikeyfun answered first, after 17.3 s; Local Claude is still reading.` / `Hedge: Local Claude answered first, after 14.0 s.` | Whose board the user got. The local read still finishes and logs its own `request completed` line. |
+| `[AiService] Hedge: … found no board; waiting for …` | One reader answered without a usable board, so the other one's board is used if it finds one. |
+| **WARN** `Hedge: apikeyfun failed while …` / `Local Claude failed after apikeyfun had answered: …` / `Hedge: neither … found a board (…)` | One side of a hedge failed: the cloud's (its key or credit), or the local read after the user already had a board. |
 | `Local Claude failure: {…}` (error log) | The failure itself: category, status, `errorCode`, `timedOut`. |
 | `Local Claude could not forget conversation …` | A rotation's delete failed. The read went ahead, and the delete is tried again later. |
 | `[AllExceptionsFilter] GET /… -> 404` for `/`, `/etc/passwd`, `/@vite/client` … | Internet scanners trying common exploits: expected, and answered 404. |
@@ -331,6 +337,7 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | `READ <time> <ms> <conversation> <serverTiming>` | One answered read: when, the backend's time, the conversation's hash, and §3.2's breakdown. |
 | `ROTATION …` | A conversation reached 20 reads and was deleted, as intended. |
 | `GROUPING …` / `GATE …` | The grouping check's and the pause's ordinary log lines. |
+| `HEDGE …` | A slow read also asked the cloud, and who answered first (§3.1, §9). |
 | `HOST health=… avail=…MB swap=…MB load=… container='running restarting restarts' claude='…'` | The 5-minute server check. `container='true false 0'` and `claude='ready (… left)'` are good; the time left is the sign-in's (§3.4). |
 | `WATCH …` | The watcher itself couldn't reach the server (SSH timeout, no answer). It tries again a minute later. |
 | `ALERT …` | Needs a look (below). |
@@ -343,6 +350,7 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | `ALERT GROUPING` | Reads aren't kept apart by device, or the check couldn't run | `mother-claude-server status` must say `clients grouped by: header`. Otherwise ask Mother Claude. |
 | `ALERT RESTART` | The backend restarted | Expected after a deploy or switch. Otherwise check the error log for a crash. |
 | `ALERT FORGET` | A rotation's delete failed | Harmless once. Repeats mean the key or the API (§2). |
+| `ALERT HEDGE` | One side of a hedge failed (§3.1) | The cloud's: check `logs/<date>.log` for its error (key, credit). The local one: read it like `ALERT FAILURE`. |
 | `ALERT HEALTH` | `/api/health` didn't answer 200 | `pm2 logs xiangqi-backend`; is the process up? |
 | `ALERT MEMORY` | Under 800 MB available | `free -m`, `docker stats --no-stream`. Don't stop other apps. |
 | `ALERT CONTAINER` | The API's container isn't running, or is restarting | `docker ps -a`, then Mother Claude. Reads are already going to the cloud. |
@@ -571,3 +579,69 @@ PC's tunnel was offline (`ERR_NGROK_3200`), so switching back wasn't an option e
 **About the watcher.** It stopped running the evening of 2026-12-15, when the Mac lost
 its network (its log shows `WATCH … Network is unreachable` from 17:03 UTC). The server's
 own logs cover the gap.
+
+---
+
+## 9. First-read speed: effort and the hedge (2026-12-20)
+
+**The problem.** A new user's first read was the slow one: median 6.4 s and slowest 10%
+38.9 s over the 13 first reads since the switch, and a new user's very first read on
+2026-12-20 took 61.5 s. 79% of all read time is `gen`, the model thinking, at about 100
+tokens a second. Starting Claude Code costs only about 1.3 s of a first read (§3.2).
+
+**The test.** Fifteen real users' screenshots were read again through the server's API,
+each in a fresh conversation, as a first read is. Eight were the slowest reads (angled
+photos of real boards, cropped boards, pieces under popups), and seven were ordinary
+screenshots. The test conversations were deleted after each read. The cloud provider read
+the same images too.
+"Off" counts the intersections that differ from the board production gave the user, after
+turning both boards Red-side down. On the hard photos even production's answer was unsure
+(confidence 0.15–0.6), so there it measures disagreement rather than error.
+
+| Reader | Hard photos: median / mean / slowest | Ordinary: median | Off per read (hard / ordinary) |
+| --- | --- | --- | --- |
+| `high` (before) | 57.8 / 64.3 / 165.6 s; one thought through all 16,384 `max_tokens` and gave no answer | 7.4 s | 1.7 / 0.3 |
+| `medium` (now), 3 runs each | 37.7 / 38.2 / 119.2 s | 6.6 s | 4.8 / 0.4 |
+| `low` | 9.1 / 10.4 / 24.6 s | 5.2 s | 20 / 0.7: misread most hard photos, rejected |
+| Cloud (`apikeyfun`, gpt-6.2-sol) | 11.7 / 19.7 / 51.3 s; one answer without a board | 4.5 s | 1.6 / 0.3 |
+
+- **Thinking time varies a lot between runs of the same photo.** One photo took 76, 97
+  and 119 s at `medium`, and it needed 4,000 to 11,500 thinking tokens. Opus 5.5 has no
+  thinking cap that still answers: it ignores a thinking budget, and `max_tokens` just
+  cuts the answer off (checked by the Mother Claude session). Effort is the only
+  control.
+- **A prompt addition was tried and not kept.** It asked for one careful pass, a single
+  self-check, and an honest "unsure" on hard photos. Over 2 runs per photo it gave a median
+  of 26.6 s against 37.7 s, but a slowest of 142 s against 119 s, fewer exact boards, and
+  ordinary boards no faster.
+
+**What production runs since 2026-12-20 13:03 UTC:**
+
+- **`LOCAL_CLAUDE_EFFORT=medium`**, Opus 5.5's own default. It reads ordinary
+  screenshots as `high` did, about 10% sooner, and hard photos about 35–45% sooner.
+- **`AI_LOCAL_VISION_HEDGE_MS=10000`** (README → *The hedge*). A read that the API hasn't
+  answered after 10 s also goes to the cloud provider, and the first usable board wins.
+  - **How often:** it would have fired on 8 of production's 113 real reads since the
+    switch (7%). Those reads took a median of 34 s.
+  - **Expected first reads** (medium plus the hedge, from the test above): hard photos
+    median 27.6 s and slowest 61 s, against 51.8 s and 125 s (plus one no-answer) before;
+    ordinary boards about 6.6 s, against 7.4 s.
+  - **Checked in production at 13:04 UTC:** an ordinary board was read locally in 3.4 s.
+    A hard photo got the cloud's board after 26.3 s, and Local Claude finished its own
+    read in the background at 32.4 s.
+
+**Planned in Mother Claude** (v0.20.2, built by the Mother Claude session; deploying it to
+`mc-api-test` needs the operator's OK):
+
+- **Always ready:** one Claude Code process is kept ready for `xiangqi-solver/` with the
+  settings of its latest read. It never closes for being idle, is replaced as soon as it's
+  taken, and is restored after a restart. That takes about 1.3 s off every first read.
+- **Longer idle time:** a conversation's own process stays up for 30 minutes rather than
+  10, so a game that pauses keeps its quick follow-up reads.
+- **For tests:** a read under `xiangqi-solver/` with other settings moves the ready
+  process to them. Send test reads with other settings from another top-level folder;
+  test reads through the backend use production's settings and are fine.
+
+**Not used: fast mode.** Opus's fast output is up to 2.5 times faster, but on a plan it is
+paid for with usage credits beyond the plan: about $0.07 for an ordinary read and $0.30 for
+a hard photo.
