@@ -56,6 +56,7 @@ them):
 | `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then the device's next read starts fresh |
 | `LOCAL_CLAUDE_TIMEOUT_MS` | `180000` (the JSON endpoints cap a read at 40 s) |
 | `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `opus[1m]` / `medium` (`high` until 2026-12-20, §9) / `16384` |
+| `LOCAL_CLAUDE_SPEED` | `fast` since 2026-12-20 14:46 UTC: Opus's fast output, paid from the Claude account's usage credits (§9) |
 
 ---
 
@@ -188,20 +189,22 @@ Each part is `name;dur=<ms>;desc="…"`, as Mother Claude measured it:
 | --- | --- |
 | `mc` | Mother Claude's own handling (a few ms) |
 | `queue` | Waiting in Mother Claude's queue (when it had to) |
-| `open` | Only when the read needs a Claude Code process (a conversation's first read, or its next read after 10 idle minutes): either `a ready Claude Code` (about 0.05 s) or `starting Claude Code` (about 0.3 s, plus a slower `start`) |
+| `open` | Only when the read needs a Claude Code process (a conversation's first read, or its next read after 30 idle minutes): either `a ready Claude Code` (about 0.06 s) or `starting Claude Code` (about 0.3 s, plus a slower `start`) |
 | `start` | Claude Code beginning the turn |
 | `ttft` | Time to the answer's first token |
 | `gen` | Writing the rest of the answer |
 | `total` | All of the above |
 
-Each conversation's Claude Code process exits after 10 idle minutes, and so does the ready
-process kept for the next new conversation. A read after a quiet spell therefore starts
-one:
+Since 2026-12-20 (Mother Claude 0.20.2, §9) one Claude Code process is always kept ready
+for `xiangqi-solver/`, and a conversation's own process stays up for 30 idle minutes
+(10 before):
 
-- **A new conversation:** about 0.8 s more.
-- **A conversation picking up again:** about 3 s more, because Claude Code reloads the
-  conversation's history first. On 2026-12-15 such a read took 6.6 s, against about 3.5 s
-  for that device's other reads.
+- **A new conversation** takes the ready process: `open` about 0.06 s and `start` about
+  0.1 s. Starting one instead takes `open` about 0.3 s and `start` 0.1–0.6 s. Only the
+  first read after the API restarts starts one.
+- **A conversation picking up after 30 idle minutes:** about 3 s more, because Claude Code
+  reloads the conversation's history first. On 2026-12-15 such a read took 6.6 s, against
+  about 3.5 s for that device's other reads.
 
 `gen` depends on the board. In the test (§8), every image showed the start position, so
 after a conversation's first read the answers came in about 1.2 s. A real game's boards
@@ -582,7 +585,7 @@ own logs cover the gap.
 
 ---
 
-## 9. First-read speed: effort and the hedge (2026-12-20)
+## 9. First-read speed: effort, the hedge, a ready process and fast mode (2026-12-20)
 
 **The problem.** A new user's first read was the slow one: median 6.4 s and slowest 10%
 38.9 s over the 13 first reads since the switch, and a new user's very first read on
@@ -630,25 +633,60 @@ turning both boards Red-side down. On the hard photos even production's answer w
     A hard photo got the cloud's board after 26.3 s, and Local Claude finished its own
     read in the background at 32.4 s.
 
-**Planned in Mother Claude** (v0.20.2, built by the Mother Claude session; deploying it to
-`mc-api-test` needs the operator's OK):
+**In Mother Claude since 2026-12-20 14:44 UTC** (0.20.2, `mother-claude-server:b19f914`;
+the lines below are in the container's `server.env`):
 
-- **Always ready:** one Claude Code process is kept ready for `xiangqi-solver/` with the
-  settings of its latest read. It never closes for being idle, is replaced as soon as it's
-  taken, and is restored after a restart. That takes about 1.3 s off every first read.
-- **Longer idle time:** a conversation's own process stays up for 30 minutes rather than
-  10, so a game that pauses keeps its quick follow-up reads.
+- **Always ready** (`MOTHER_CLAUDE_API_KEEP_READY=xiangqi-solver`): one Claude Code process
+  is kept ready for `xiangqi-solver/` with the settings of its latest read. It never
+  closes for being idle, is replaced as soon as it's taken, and is restored after a
+  restart. A new conversation then skips starting Claude Code (§3.2).
+- **Longer idle time** (`MOTHER_CLAUDE_API_IDLE_CLOSE=xiangqi-solver=30m`): a
+  conversation's own process stays up for 30 minutes rather than 10, so a game that
+  pauses keeps its quick follow-up reads.
+- **Memory** (`MOTHER_CLAUDE_API_MAX_OPEN=5`, `MOTHER_CLAUDE_API_SPARES=0`): at most 5
+  conversations keep a process, and past that the idle one used longest ago is closed.
+  That is 6 processes of about 130 MB at most, under the container's 1 GiB. Real traffic
+  has never had more than 2 devices within 30 minutes.
 - **For tests:** a read under `xiangqi-solver/` with other settings moves the ready
-  process to them. Send test reads with other settings from another top-level folder;
-  test reads through the backend use production's settings and are fine.
+  process to them. Send test reads with other settings (another effort or speed) from
+  another top-level folder. Test reads through the backend use production's settings and
+  are fine.
 
-**Fast mode (approved 2026-12-20, not on yet).** Opus's fast output writes up to 2.5 times
-faster. On a plan it is paid for with usage credits: about $0.07 for an ordinary read and
-$0.30 for a hard photo.
+**Fast mode, on since 2026-12-20 14:46:48 UTC** (`LOCAL_CLAUDE_SPEED=fast`, sent as
+`speed: "fast"`; README → `LOCAL_CLAUDE_SPEED`). Opus 5.5's fast output costs twice the
+standard price, and on a Claude plan all of it is paid from the account's usage credits.
 
-- **How to turn it on:** set `LOCAL_CLAUDE_SPEED=fast` (sent as `speed: "fast"`, see the
-  README). It needs the Mother Claude release that passes `speed` on (0.20.2); older ones
-  ignore it.
-- **When fast output is refused** (no credits, a limit), Claude Code answers at standard
-  speed instead of failing. Each read's `usage.speed` in the `request completed` line
-  says which speed it really ran at.
+| Same screenshot (start position), through production | Total | `open` | `gen` |
+| --- | --- | --- | --- |
+| Standard, a first read starting Claude Code (13:41) | 2.72 s | 0.26 s | 0.95 s for 132 tokens |
+| Fast, a first read starting Claude Code | 2.30 s | 0.27 s | 1.03 s for 315 tokens |
+| Fast, a first read on the ready process | 1.37 s | 0.06 s | 0.32 s for 132 tokens |
+| Fast, the next read | 1.14 s | — | 0.31 s for 132 tokens |
+
+- **Writing speed:** about 140 tokens a second before, about 420 with fast mode.
+- **Hard photos:** writing is 80–95% of their time, so they should take a little under
+  half as long. That is an estimate from the writing speed, not yet measured on real
+  reads. The 61.5 s first read described above would take about 23–27 s.
+- **What a read costs** (Opus 5.5 fast: $8 per million input tokens, $40 per million
+  output; Claude Code writes its prompt cache for 1 hour, at twice the input price):
+  - an ordinary read is about $0.04, or $0.08 when nothing is cached yet;
+  - a hard photo with 5,000 to 11,500 thinking tokens is about $0.25–0.55.
+
+  Each `request completed` line logs the tokens behind this (`usage`, §3.1). The real
+  spend shows in the Claude account's usage settings.
+- **When fast output is refused,** Claude Code goes on at standard speed instead of
+  failing: the read still answers, only slower. `usage.speed` in the `request completed`
+  line says which speed answered. The refusal belongs to that conversation's Claude Code
+  process, not to the one read:
+  - **A fast-mode rate limit** is a cooldown. That conversation answers `standard` until
+    the cooldown ends, then `fast` again by itself.
+  - **Usage credits off or used up** turn fast mode off in that process, so its later
+    reads stay `standard` until it closes: 30 idle minutes, a restart, or room needed for
+    another conversation. A new process checks again when it starts.
+  - So a run of `standard` after `fast` in one conversation means that process fell
+    back. If it goes back to `fast` by itself, it was a cooldown. If it stays `standard`,
+    check the account's usage credits. A new conversation's first answer shows the
+    account's state at that moment.
+- **To turn it off:** remove `LOCAL_CLAUDE_SPEED` from the server `.env` and restart the
+  backend. Speed is part of a conversation's settings, so each device's next read starts
+  a fresh conversation, and the ready process changes over after that first read.
