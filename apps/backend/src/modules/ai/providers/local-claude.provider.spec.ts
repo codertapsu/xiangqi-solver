@@ -84,6 +84,7 @@ function message(
     stopReason?: string;
     content?: unknown[];
     serverTiming?: string;
+    usage?: Record<string, unknown>;
   } = {},
 ): Response {
   const conversationId = options.conversationId === undefined ? CONV_A : options.conversationId;
@@ -102,7 +103,7 @@ function message(
       content: options.content ?? [{ type: 'text', text: options.text ?? VALID_BOARD }],
       stop_reason: options.stopReason ?? 'end_turn',
       stop_sequence: null,
-      usage: { input_tokens: 1200, output_tokens: 300 },
+      usage: options.usage ?? { input_tokens: 1200, output_tokens: 300 },
     }),
     { status: 200, headers },
   );
@@ -189,6 +190,7 @@ interface SentBody {
     }[];
   }[];
   output_config?: { effort: string };
+  speed?: string;
 }
 
 function bodyOf(call: Call): SentBody {
@@ -285,6 +287,7 @@ describe('LocalClaudeVisionProvider', () => {
       expect(body.system.startsWith(BOARD_EXTRACTION_PROMPT)).toBe(true);
       expect(body.system).toContain('Read ONLY the image in the latest user message');
       expect(body).not.toHaveProperty('output_config');
+      expect(body).not.toHaveProperty('speed');
       expect(body).not.toHaveProperty('stream');
       expect(body).not.toHaveProperty('tools');
 
@@ -329,6 +332,20 @@ describe('LocalClaudeVisionProvider', () => {
       expect(body.max_tokens).toBe(4096);
     });
 
+    it('asks for fast output when LOCAL_CLAUDE_SPEED is fast', async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({ localClaudeEffort: 'medium', localClaudeSpeed: 'fast' }),
+        errorLog,
+      );
+
+      await provider.extractBoardState(input);
+
+      const body = bodyOf(calls[0]);
+      expect(body.speed).toBe('fast');
+      expect(body.output_config).toEqual({ effort: 'medium' });
+    });
+
     it("logs where an answer's time went when Mother Claude says (Server-Timing)", async () => {
       const timing =
         'mc;dur=31, queue;dur=0, open;dur=2;desc="a ready Claude Code", ttft;dur=2410, total;dur=3302';
@@ -346,6 +363,43 @@ describe('LocalClaudeVisionProvider', () => {
       expect(completed()[0].serverTiming).toBe(timing);
       // Versions that send none leave the field out.
       expect(completed()[1]).not.toHaveProperty('serverTiming');
+    });
+
+    it("logs the answer's token counts and the speed it ran at", async () => {
+      scriptFetch([
+        message({
+          usage: {
+            input_tokens: 3,
+            cache_creation_input_tokens: 4601,
+            cache_read_input_tokens: 0,
+            output_tokens: 684,
+            speed: 'standard',
+          },
+        }),
+        message({ usage: {} }),
+      ]);
+      const provider = new LocalClaudeVisionProvider(
+        configWith({ localClaudeSpeed: 'fast' }),
+        errorLog,
+      );
+      const completed = (): Record<string, unknown>[] =>
+        loggerLogSpy.mock.calls
+          .map((args: unknown[]) => String(args[0]))
+          .filter((line) => line.startsWith('Local Claude request completed: '))
+          .map((line) => JSON.parse(line.slice(line.indexOf('{'))) as Record<string, unknown>);
+
+      await provider.extractBoardState(input);
+      await provider.extractBoardState(input);
+
+      // Asked for fast, but the answer says it ran at standard speed (fast was refused).
+      expect(completed()[0].usage).toEqual({
+        input: 3,
+        cacheWrite: 4601,
+        cacheRead: 0,
+        output: 684,
+        speed: 'standard',
+      });
+      expect(completed()[1]).not.toHaveProperty('usage');
     });
 
     it('sends the bearer token only when one is configured', async () => {

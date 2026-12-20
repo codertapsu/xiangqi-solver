@@ -83,6 +83,7 @@ Every variable has a safe mock default (see `.env.example`).
 | `LOCAL_CLAUDE_TOKEN`               | _(empty)_                      | Bearer token: the server's key (or a Mother Claude token); needed through a tunnel |
 | `LOCAL_CLAUDE_MODEL`               | _(empty)_                      | Model or alias (`opus`, `sonnet`, `haiku`); empty uses the server's default model |
 | `LOCAL_CLAUDE_EFFORT`              | _(empty)_                      | `output_config.effort`; empty leaves it out                                 |
+| `LOCAL_CLAUDE_SPEED`               | _(empty)_                      | `fast` sends `speed: "fast"` (fast output, billed beyond the plan); empty leaves it out |
 | `LOCAL_CLAUDE_MAX_TOKENS`          | `16384`                        | `max_tokens` of each read (thinking counts too)                             |
 | `LOCAL_CLAUDE_CLIENT_ID`           | `xiangqi-solver/{deviceId}/{date}` | `X-Client-Id` template: each read's folder in Mother Claude, so its conversation (see below) |
 | `LOCAL_CLAUDE_TIME_ZONE`           | _(empty)_                      | IANA zone of `{date}`; empty = the backend's own                            |

@@ -163,8 +163,8 @@ so `less -R` shows them cleanly.
 | --- | --- |
 | `Local vision: every device tries claude at http://127.0.0.1:5612 first (at most 4 reads at once; apikeyfun is asked too after 10000 ms).` | Startup: the API the backend really uses, and the hedge's delay. |
 | `Starting Nest application` | The backend (re)started. |
-| `Local Claude request started: {…}` | A read is going out: model, effort, image bytes, timeout. |
-| `Local Claude request completed: {…}` | Answered. `elapsedMs` is the backend's time from request to parsed board; `serverTiming` is where the API spent it (§3.2). |
+| `Local Claude request started: {…}` | A read is going out: model, effort, speed, image bytes, timeout. |
+| `Local Claude request completed: {…}` | Answered. `elapsedMs` is the backend's time from request to parsed board; `serverTiming` is where the API spent it (§3.2); `usage` is the answer's tokens (`input`, `cacheWrite`, `cacheRead`, `output`) and the `speed` it really ran at. |
 | `Local Claude conversation <id> holds 20 reads; starting the folder's next one fresh.` | Rotation. Expected after every 20 reads of a device's day. |
 | `[LocalClaudeGroupingCheck] …` | The grouping check (README → *The grouping is checked*). `keeps reads apart by device` is good; a **WARN** means every device shares one conversation. |
 | `[LocalVisionGate] Local vision failed (…); reads go to the cloud provider for N s …` | Paused after a failure. `Local vision answers again after …` means it resumed. |
@@ -642,6 +642,13 @@ turning both boards Red-side down. On the hard photos even production's answer w
   process to them. Send test reads with other settings from another top-level folder;
   test reads through the backend use production's settings and are fine.
 
-**Not used: fast mode.** Opus's fast output is up to 2.5 times faster, but on a plan it is
-paid for with usage credits beyond the plan: about $0.07 for an ordinary read and $0.30 for
-a hard photo.
+**Fast mode (approved 2026-12-20, not on yet).** Opus's fast output writes up to 2.5 times
+faster. On a plan it is paid for with usage credits: about $0.07 for an ordinary read and
+$0.30 for a hard photo.
+
+- **How to turn it on:** set `LOCAL_CLAUDE_SPEED=fast` (sent as `speed: "fast"`, see the
+  README). It needs the Mother Claude release that passes `speed` on (0.20.2); older ones
+  ignore it.
+- **When fast output is refused** (no credits, a limit), Claude Code answers at standard
+  speed instead of failing. Each read's `usage.speed` in the `request completed` line
+  says which speed it really ran at.

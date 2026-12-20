@@ -98,6 +98,8 @@ interface ReadSettings {
   token: string;
   model: string;
   effort: string;
+  /** LOCAL_CLAUDE_SPEED: `fast`, or blank for standard output. */
+  speed: string;
   maxTokens: number;
   timeoutMs: number;
   timeZone?: string;
@@ -144,6 +146,28 @@ type ConversationUse = 'latest' | 'one-off';
 interface ClaudeMessage {
   content?: unknown;
   stop_reason?: unknown;
+  usage?: unknown;
+}
+
+/**
+ * The answer's token counts and the speed it was written at, for the log: what
+ * a read cost, and whether a read sent with LOCAL_CLAUDE_SPEED=fast really ran
+ * fast (Claude Code falls back to standard speed when fast output is refused).
+ */
+function usageOf(message: ClaudeMessage): Record<string, number | string> | undefined {
+  if (!isRecord(message.usage)) return undefined;
+  const usage = message.usage;
+  const out: Record<string, number | string> = {};
+  for (const [key, name] of [
+    ['input_tokens', 'input'],
+    ['cache_creation_input_tokens', 'cacheWrite'],
+    ['cache_read_input_tokens', 'cacheRead'],
+    ['output_tokens', 'output'],
+  ] as const) {
+    if (typeof usage[key] === 'number') out[name] = usage[key];
+  }
+  if (typeof usage.speed === 'string') out.speed = usage.speed.slice(0, 20);
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** The `code` of a failure this provider threw. */
@@ -276,6 +300,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         baseUrl: settings.baseUrl,
         model: settings.model || 'server-default',
         effort: settings.effort || 'default',
+        speed: settings.speed || 'standard',
         maxTokens: settings.maxTokens,
         timeoutMs: settings.timeoutMs,
         imageBytes: input.imageBuffer.byteLength,
@@ -304,6 +329,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
       token: ai?.localClaudeToken?.trim() || '',
       model: input.modelOverride?.trim() || ai?.localClaudeModel?.trim() || '',
       effort: ai?.localClaudeEffort?.trim() || '',
+      speed: ai?.localClaudeSpeed?.trim() || '',
       maxTokens: ai?.localClaudeMaxTokens ?? DEFAULT_MAX_TOKENS,
       timeoutMs: Math.min(
         ai?.localClaudeTimeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -757,6 +783,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         },
       ],
       ...(settings.effort ? { output_config: { effort: settings.effort } } : {}),
+      ...(settings.speed ? { speed: settings.speed } : {}),
     };
   }
 
@@ -851,6 +878,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
     }
 
     const result = this.parseOutput(text, input, settings.model, settings.baseUrl);
+    const usage = usageOf(message);
     this.logger.log(
       `Local Claude request completed: ${JSON.stringify({
         baseUrl: settings.baseUrl,
@@ -858,6 +886,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         ...(exchange.conversationId ? { conversationId: exchange.conversationId } : {}),
         elapsedMs: Date.now() - startedAt,
         ...(exchange.serverTiming ? { serverTiming: exchange.serverTiming } : {}),
+        ...(usage ? { usage } : {}),
       })}`,
     );
     // A conversation now exists, so a folder no read uses can tell whether

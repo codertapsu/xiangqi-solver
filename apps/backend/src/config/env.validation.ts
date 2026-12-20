@@ -106,6 +106,10 @@ export const envSchema = z.object({
   LOCAL_CLAUDE_TOKEN: z.string().default(''),
   LOCAL_CLAUDE_MODEL: z.string().default(''),
   LOCAL_CLAUDE_EFFORT: z.enum(['', 'low', 'medium', 'high', 'xhigh', 'max']).default(''),
+  // `fast` asks for the model's fast output (`speed: "fast"`, up to 2.5x the
+  // writing speed, paid beyond a Claude plan as usage credits); blank leaves
+  // `speed` out. Needs a Mother Claude that passes it on (0.20.2 or later).
+  LOCAL_CLAUDE_SPEED: z.enum(['', 'fast']).default(''),
   // The answer is ~300 tokens, but thinking counts against max_tokens too, and
   // at high effort it can run to thousands. Too low surfaces as
   // VISION_OUTPUT_TRUNCATED (and falls back to the cloud provider).

@@ -44,6 +44,8 @@ export interface AppConfig {
     /** Blank model uses the server's default model; blank effort is left out. */
     localClaudeModel: string;
     localClaudeEffort: string;
+    /** `fast`: ask for fast output (`speed`), billed beyond the plan. Blank = standard. */
+    localClaudeSpeed: string;
     /** `max_tokens` of each read (thinking counts against it too). */
     localClaudeMaxTokens: number;
     /** The `X-Client-Id` template: each read's folder, and so its conversation. */
@@ -167,6 +169,7 @@ export function configuration(): { app: AppConfig } {
       localClaudeToken: env.LOCAL_CLAUDE_TOKEN,
       localClaudeModel: env.LOCAL_CLAUDE_MODEL,
       localClaudeEffort: env.LOCAL_CLAUDE_EFFORT,
+      localClaudeSpeed: env.LOCAL_CLAUDE_SPEED,
       localClaudeMaxTokens: env.LOCAL_CLAUDE_MAX_TOKENS,
       localClaudeClientId: env.LOCAL_CLAUDE_CLIENT_ID,
       localClaudeTimeZone: env.LOCAL_CLAUDE_TIME_ZONE,
