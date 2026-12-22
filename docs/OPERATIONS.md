@@ -55,7 +55,7 @@ them):
 | `LOCAL_CLAUDE_TOKEN` | the key in `/root/mc-api-test/api-key` (compare by fingerprint, §5) |
 | `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then the device's next read starts fresh |
 | `LOCAL_CLAUDE_TIMEOUT_MS` | `180000` (the JSON endpoints cap a read at 40 s) |
-| `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `opus[1m]` / `medium` (`high` until 2026-12-20, §9) / `16384` |
+| `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `claude-opus-5-5` (`opus[1m]` until 2026-12-22, §9) / `medium` (`high` until 2026-12-20, §9) / `16384` |
 | `LOCAL_CLAUDE_SPEED` | `fast` since 2026-12-20 14:46 UTC: Opus's fast output, paid from the Claude account's usage credits (§9) |
 
 ---
@@ -634,7 +634,8 @@ turning both boards Red-side down. On the hard photos even production's answer w
     read in the background at 32.4 s.
 
 **In Mother Claude since 2026-12-20 14:44 UTC** (0.20.2, `mother-claude-server:b19f914`;
-the lines below are in the container's `server.env`):
+0.21.0, `03e9779`, since 2026-12-22 08:45 UTC; the lines below are in the container's
+`server.env`):
 
 - **Always ready** (`MOTHER_CLAUDE_API_KEEP_READY=xiangqi-solver`): one Claude Code process
   is kept ready for `xiangqi-solver/` with the settings of its latest read. It never
@@ -690,3 +691,12 @@ standard price, and on a Claude plan all of it is paid from the account's usage 
 - **To turn it off:** remove `LOCAL_CLAUDE_SPEED` from the server `.env` and restart the
   backend. Speed is part of a conversation's settings, so each device's next read starts
   a fresh conversation, and the ready process changes over after that first read.
+- **Name the model, and check after every Mother Claude update.** On 2026-12-22 Mother
+  Claude 0.21.0 brought Claude Code 2.1.354, which moved the `opus` alias from
+  claude-opus-5-5 to claude-opus-5-6. Reads still asked for fast output but came back
+  `standard`, writing about 2.5 times slower. The same image with `claude-opus-5-5`
+  named was fast, so since 08:48 UTC `LOCAL_CLAUDE_MODEL=claude-opus-5-5`.
+  - **The check:** after an update, send a test read through the backend.
+  - **What to look for:** `usage.speed` in its `request completed` line, and the
+    `model` of its answer in the conversation's transcript. A model change also means
+    re-testing accuracy (the test above used Opus 5.5).
