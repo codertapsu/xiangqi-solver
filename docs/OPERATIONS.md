@@ -696,6 +696,12 @@ standard price, and on a Claude plan all of it is paid from the account's usage 
   claude-opus-5-5 to claude-opus-5-6. Reads still asked for fast output but came back
   `standard`, writing about 2.5 times slower. The same image with `claude-opus-5-5`
   named was fast, so since 08:48 UTC `LOCAL_CLAUDE_MODEL=claude-opus-5-5`.
+  - **Why:** Anthropic's fast-mode page lists fast output on the Claude API only for
+    Fable 5.2, Mythos 5.2 and Opus 5.5; Opus 5.6 has it only on Google Cloud (checked by
+    the Mother Claude session, 2026-12-22). Claude Code then answers at standard speed
+    without an error.
+  - `[1m]` isn't needed: it only raises how long Claude Code lets a conversation grow
+    before compacting it, and ours stay under 50k tokens.
   - **The check:** after an update, send a test read through the backend.
   - **What to look for:** `usage.speed` in its `request completed` line, and the
     `model` of its answer in the conversation's transcript. A model change also means
