@@ -26,14 +26,15 @@ type Occasion = 'startup' | 'first-read' | 'recheck';
 /**
  * Warns when Mother Claude does not tell clients apart by `X-Client-Id`.
  *
- * Every read is filed in its device's folder for the day, and `latest` goes on
- * in that folder's conversation. That holds only while Mother Claude's HTTP API
- * server has "Tell clients apart by" set to the X-Client-Id header. Under any
- * other setting all of the backend's reads land in one folder: every device's
- * `latest` goes on in one shared conversation, devices collide on it (409, so
- * their reads go to the cloud), and forgetting a full conversation fails, so it
- * never stops growing. A server started with empty defaults is in that state
- * without any error.
+ * Every read is filed in its device's folder for the day, under `xiangqi-solver/`.
+ * That holds only while Mother Claude's HTTP API server has "Tell clients apart
+ * by" set to the X-Client-Id header; under any other setting all of the
+ * backend's reads land in one folder. Each read still names its device's own
+ * conversation by id, so boards never mix, but the reads lose what Mother Claude
+ * keeps for the folders under `xiangqi-solver/` (a Claude Code process always
+ * ready, so a first read is quick, and a longer idle time), and the folders no
+ * longer show which devices used the server. A server started with empty
+ * defaults is in that state without any error.
  *
  * The check costs no model usage: `GET /v1/conversations?limit=1` in a folder
  * no read goes to. Kept apart, that folder lists nothing. Not kept apart, the
@@ -110,9 +111,10 @@ export class LocalClaudeGroupingCheck implements OnApplicationBootstrap {
         if (payload.data.length > 0) {
           this.logger.warn(
             `Local Claude does NOT keep reads apart by device: a folder no read goes to ` +
-              `(${CLIENT_HEADER}: ${GROUPING_CHECK_CLIENT_ID}) lists a conversation, so ` +
-              "every device's reads share one conversation, collide on it and never " +
-              `start fresh. Set the HTTP API server's "Tell clients apart by" to the ` +
+              `(${CLIENT_HEADER}: ${GROUPING_CHECK_CLIENT_ID}) lists a conversation. ` +
+              'Boards do not mix (each read names its own conversation), but reads lose ' +
+              'the ready process and longer idle time kept for xiangqi-solver/, so they ' +
+              `are slower. Set the HTTP API server's "Tell clients apart by" to the ` +
               `${CLIENT_HEADER} header.`,
           );
         } else if (occasion === 'startup') {

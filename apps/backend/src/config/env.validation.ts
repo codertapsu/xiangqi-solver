@@ -139,13 +139,16 @@ export const envSchema = z.object({
     .refine((zone) => zone === '' || isTimeZone(zone), {
       message: 'must be an IANA time zone such as Asia/Ho_Chi_Minh, or empty',
     }),
-  // How many reads a conversation takes before its folder's next read starts a
-  // fresh one, so a busy device's day doesn't slow down as it grows. The full
-  // conversation is forgotten (DELETE /v1/conversations/{id}; its transcript
-  // stays on Mother Claude's computer) and `latest` begins anew. Counted in
-  // memory, so a restart counts again; through a tunnel it needs
-  // LOCAL_CLAUDE_TOKEN. 0 = never: one conversation per folder.
+  // How many reads a device's conversation takes before a fresh one takes over,
+  // so a busy day doesn't slow down (or cost more) as it grows. The fresh one is
+  // prepared in the background with the device's last board, so no read waits for
+  // it; the full one is then forgotten (DELETE /v1/conversations/{id}; its
+  // transcript stays on Mother Claude's computer). 0 = no limit.
   LOCAL_CLAUDE_READS_PER_CONVERSATION: intFromEnv(20, 0, 10_000),
+  // After this many minutes without a read, a device's next one starts a fresh
+  // conversation: resuming an old one is slower, and past an hour much slower and
+  // dearer. Keep it at or below Mother Claude's idle time for the folder. 0 = never.
+  LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES: intFromEnv(30, 0, 1_440),
   // Far shorter than the Codex deadline on purpose: a vision turn should take
   // seconds, and failing fast is what lets the cloud fallback answer while the
   // user is still waiting.

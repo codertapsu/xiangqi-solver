@@ -85,9 +85,10 @@ Every variable has a safe mock default (see `.env.example`).
 | `LOCAL_CLAUDE_EFFORT`              | _(empty)_                      | `output_config.effort`; empty leaves it out                                 |
 | `LOCAL_CLAUDE_SPEED`               | _(empty)_                      | `fast` sends `speed: "fast"` (fast output, billed beyond the plan); empty leaves it out |
 | `LOCAL_CLAUDE_MAX_TOKENS`          | `16384`                        | `max_tokens` of each read (thinking counts too)                             |
-| `LOCAL_CLAUDE_CLIENT_ID`           | `xiangqi-solver/{deviceId}/{date}` | `X-Client-Id` template: each read's folder in Mother Claude, so its conversation (see below) |
+| `LOCAL_CLAUDE_CLIENT_ID`           | `xiangqi-solver/{deviceId}/{date}` | `X-Client-Id` template: each read's folder in Mother Claude (see below)     |
 | `LOCAL_CLAUDE_TIME_ZONE`           | _(empty)_                      | IANA zone of `{date}`; empty = the backend's own                            |
-| `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`                        | Reads a conversation takes before its folder starts a fresh one; `0` = never |
+| `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`                        | Reads a device's conversation takes before a fresh one, prepared in the background, takes over; `0` = no limit |
+| `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` | `30`                      | Minutes without a read after which a device's next one starts a fresh conversation; `0` = never |
 | `LOCAL_CLAUDE_TIMEOUT_MS`          | `180000`                       | Local Claude request deadline (non-streaming requests cap it at 40 s)       |
 | `VISION_PREPROCESS`                | `true`                         | sharp preprocessing (EXIF rotate + downscale + JPEG) before the vision call |
 | `VISION_IMAGE_SHORT_SIDE`          | `768`                          | Downscale budget: shortest side (px)                                        |
@@ -238,7 +239,7 @@ Set Mother Claude up on its **HTTP API** page:
 
 | Setting                | Value                                                        |
 | ---------------------- | ------------------------------------------------------------ |
-| Version                | **0.16.3 or later** (nested client folders and `latest`)     |
+| Version                | **0.16.3 or later** (nested client folders); 0.20.2 for fast output and an always-ready process |
 | Tell clients apart by  | **X-Client-Id header**                                       |
 | Clients' folder        | `/Users/marcus/development/mother-claude-api`                |
 | Then                   | start the server (optionally **Start when Mother Claude opens**) |
@@ -260,18 +261,41 @@ in a base64 device ID never adds a folder. Around the placeholders, a template
 may use letters, digits, `.`, `-`, `_` and `/`, up to 6 folders deep; any other
 template stops the backend at boot.
 
-A read with a device ID also sends `x-conversation-id: latest`, with only its
-new image: Mother Claude goes on in the folder's latest conversation with the
-same settings (system prompt, output format, effort and `max_tokens`; not the
-model), or starts one. With the default template that is one conversation per
-device per day (a fresh one every `LOCAL_CLAUDE_READS_PER_CONVERSATION` reads),
-and the HTTP API page lists each device's day as a client.
+**A device's reads go on in one conversation, to be fast.** Every answer names its
+conversation (`x-conversation-id`), and the device's next read names it again, with
+only its new image. The first read of a folder names none, and Mother Claude starts
+one. Each board is read on its own, but a read right after one of the same game thinks
+for a fraction as long: Claude has the position a move or two earlier, and its own
+reading of it, in view. (Tested on real boards on 2026-12-23. A board from earlier in
+the session, a worked example, or the last board handed over as text did not help; see
+[`docs/OPERATIONS.md`](../../docs/OPERATIONS.md) §10.) So the conversation is kept short
+and recent:
+
+- **Full.** Once it holds `LOCAL_CLAUDE_READS_PER_CONVERSATION` reads (default 20), the
+  backend prepares the next one in the background: it reads the device's last board
+  again in a new conversation, and the device's next read goes on there, with the
+  position before it already in view. No read waits for it: until it is ready, reads go
+  on in the full one. A warm-up that fails is tried again after the next read. The full
+  conversation is then forgotten. Each warm-up is a second reading of a board the user
+  already has, so the log warns when the two differ (`read one board two ways`).
+- **Idle.** After `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` without a read (default 30),
+  the next one starts fresh. Going back to an old conversation loads its whole history
+  first, and past an hour caches it again too: on 2026-12-22 such a read took 9.4 s and
+  cost about $0.63, against 2–3 s and under $0.08 for a fresh one. Keep this at or below
+  Mother Claude's idle time for `xiangqi-solver/` (30 minutes), after which a
+  conversation's process closes anyway.
+- **Restarted.** Which conversation is a device's is kept in memory: after a restart,
+  each device starts fresh once.
+
+With the default template, the HTTP API page lists each device's day as a client.
 
 **The grouping is checked, not assumed.** It holds only while the server tells
-clients apart by the X-Client-Id header, and a server started with other
-settings gives no error: all reads land in one folder, so every device's
-`latest` goes on in one shared conversation, devices collide on it, and it
-never starts fresh. So `LocalClaudeGroupingCheck` lists the conversations of
+clients apart by the X-Client-Id header, and a server started with other settings gives
+no error: all reads land in one folder. Boards still don't mix (each read names its own
+device's conversation), but the reads lose what Mother Claude keeps for the folders
+under `xiangqi-solver/` (a Claude Code process always ready, which makes first reads
+quick, and a longer idle time), and the folders no longer show which devices used the
+server. So `LocalClaudeGroupingCheck` lists the conversations of
 `xiangqi-solver/grouping-check`, a folder no read goes to (`GET
 /v1/conversations?limit=1`, no model usage). It runs at startup, again after
 the first answered read, and then at most once an hour after an answered read.
@@ -296,65 +320,44 @@ what they mean, the read watcher (`scripts/ops/watch-local-claude.py`), read sum
 - A folder's reads run one at a time, so a device never collides with itself on
   its own conversation. A read waiting behind a slow one gives up at its own
   deadline, in time for the cloud fallback.
-- A conversation still answering a request this backend did not queue (one it
-  gave up on, or another backend process's) answers `409`; one that is only
-  finishing its last turn is waited for up to 10 s first. That read goes to the
-  cloud provider without pausing the bridge, and the folder's next read starts
-  fresh.
-- A read without a device ID goes to `…/anonymous/…` without
-  `x-conversation-id`, so it is a conversation of its own: strangers are never
-  merged. The app sends one; with `AI_LOCAL_VISION_DEVICES=all`, a request
-  without one (an app too old to send it) gets here too.
+- A device's conversation that is busy with a request this backend did not queue
+  (`409`) is not expected, since a conversation with an unanswered turn is never gone
+  on in. That read goes to the cloud provider without pausing the bridge, and the
+  folder's next read starts fresh.
+- A read without a device ID goes to `…/anonymous/…` in a conversation of its own:
+  strangers are never merged. The app sends one; with `AI_LOCAL_VISION_DEVICES=all`, a
+  request without one (an app too old to send it) gets here too.
 - A read on an override model is a one-off conversation too: it is a second
   opinion on the same image (the accuracy cascade's re-read), which must not see
   the first read's answer. The cascade does not run on local bridges today.
-- `latest` only goes on in a conversation that `latest` began or went on in, so
-  none of these one-offs ever takes the place of a device's day conversation.
-- **Starting fresh.** Once a conversation holds
-  `LOCAL_CLAUDE_READS_PER_CONVERSATION` reads (default 20), the folder's next
-  read first forgets it with `DELETE /v1/conversations/{id}`, so that read's
-  `latest` begins a fresh conversation and a busy device's day doesn't slow
-  down as it grows. Forgetting removes Mother Claude's record (the HTTP API page
-  no longer lists that conversation), while its Claude Code transcript stays on
-  Mother Claude's computer. The reads are counted in memory, so a restart
-  counts again. A busy conversation is tried again at the next read, a refused
-  or failed delete waits another round of reads, and the read itself always
-  goes ahead. Through a tunnel the delete needs `LOCAL_CLAUDE_TOKEN`, whatever
-  the server's Access says. `0` keeps one conversation per folder.
-- **Unanswered reads.** Mother Claude keeps a turn that failed in its
-  conversation without taking it back, so a `latest` read after it would see
-  that board, unanswered, in its history (and an image the API can't process
-  would fail every later read there). So after a read that timed out, met a
-  busy conversation (`409`), or failed with an error that has no `error.code`
-  (a turn's own error, whatever its status: `400`, `401`, `402`, `429` at the
-  plan's limit, `5xx`), the folder's next read first forgets that conversation
-  and begins a fresh one. Error answers never name their conversation, so it
-  is the one the folder's earlier answers named, or after a restart the newest
-  that `GET /v1/conversations` lists for the folder (none listed: Mother Claude
-  already forgot it, as it does a conversation whose first read failed).
+- Both one-offs are forgotten as soon as they are answered, so their process closes.
+- **Unanswered reads.** Mother Claude keeps a turn that failed in its conversation
+  without taking it back, so the next read there would see that board, unanswered (and
+  an image the API can't process would fail every later read there). So after a read
+  that timed out or failed with an error that has no `error.code` (a turn's own error,
+  whatever its status: `400`, `401`, `402`, `429` at the plan's limit, `5xx`), the folder
+  leaves that conversation: its next read starts fresh, or goes on in the one prepared.
   Mother Claude's own refusals carry an `error.code` (`api_key_required`,
-  `bridge_not_started`, its failed-auth block's `rate_limited`, …) and come
-  before any turn, so they leave the conversation alone, as do a complete
-  answer that is not a board and a request that never reached Mother Claude.
-  While the conversation is still stopping that turn (the delete answers
-  `409`), the read goes to the cloud provider and the next one tries again. A
-  delete that is refused or fails lets the read go ahead and is tried again at
-  the next read; Mother Claude's own `404` means the conversation is already
-  gone. The marks are also kept in `<HINTS_DATA_DIR>/local-claude-unanswered.json`
-  (each folder as its SHA-256, since a folder names its device; at most 1000,
-  dropped after a week), because Mother Claude can't tell such a conversation
-  apart and a restart before the folder's next read would otherwise lose them.
-- The fixed prompt is the system prompt and stays byte-identical, since a
-  conversation only goes on under the same one. Each read's message carries the
-  image, an instruction to read only that image (earlier boards are history),
-  and the side hint.
-
-Older versions of Mother Claude take the whole path as one folder name and
-refuse `latest` with a `400`, so every local read falls back to `AI_PROVIDER`.
+  `bridge_not_started`, its failed-auth block's `rate_limited`, …) and come before any
+  turn, so the conversation goes on, as it does after a complete answer that is not a
+  board and a request that never reached Mother Claude.
+- **Forgetting** is `DELETE /v1/conversations/{id}`, in the background: Mother Claude's
+  record goes (the HTTP API page no longer lists it) and its process closes, while its
+  Claude Code transcript stays on Mother Claude's computer. One still ending a turn
+  (`409`) is tried again for a minute. A delete that fails only leaves the conversation
+  to close when it is idle, and is logged. Through a tunnel it needs
+  `LOCAL_CLAUDE_TOKEN`, whatever the server's Access says.
+- The fixed prompt is the system prompt and stays byte-identical, since a ready process
+  only serves the settings it started with. It tells Claude how much to think: most
+  screenshots are clear app boards, to be written down at once. Each read's message
+  carries the image, an instruction to read only that image (earlier boards are
+  history), and the side hint.
 
 **Never retried.** A read is a turn, and a turn is never sent twice: a
 connection failure can leave one running even when the backend never saw its
-answer. A read that meets a busy conversation (`409`) is not sent again either.
+answer. The one exception ran no turn: a conversation Mother Claude no longer has
+(`404 not_found_error`, deleted on its page, say), after which the read starts a
+fresh one.
 
 **Errors.** Mother Claude answers in the Claude API's error envelope, with its
 own `error.code`. Not started (`bridge_not_started`), Claude signed out

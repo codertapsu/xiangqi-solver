@@ -2,12 +2,10 @@ import {
   HttpException,
   Injectable,
   Logger,
-  OnModuleDestroy,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import * as path from 'path';
 import { AppConfig } from '../../../config/configuration';
 import {
   AiVisionProvider,
@@ -33,7 +31,6 @@ import {
   folderName,
   resolveClientId,
 } from './local-claude-client-id';
-import { UNANSWERED_FILE, UnansweredMarks } from './local-claude-unanswered.store';
 
 /**
  * A board read is a single vision turn, not a coding task, so it should take
@@ -44,27 +41,49 @@ import { UNANSWERED_FILE, UnansweredMarks } from './local-claude-unanswered.stor
 const DEFAULT_TIMEOUT_MS = 180_000;
 /** The answer is small, but thinking counts against `max_tokens` too. */
 const DEFAULT_MAX_TOKENS = 16_384;
-/** Reads a conversation takes before its folder starts a fresh one. */
+/** Reads a conversation takes before a fresh one takes over. */
 const DEFAULT_READS_PER_CONVERSATION = 20;
-/** Folders whose reads are counted at once; past it, the one used longest ago counts again. */
-const COUNTED_FOLDERS = 1_000;
-/** How long forgetting a full conversation may hold up the read that follows it. */
+/** Minutes without a read after which a folder's next one starts fresh. */
+const DEFAULT_FRESH_AFTER_IDLE_MINUTES = 30;
+/** Folders whose conversation is remembered; past it, the one used longest ago starts fresh. */
+const REMEMBERED_FOLDERS = 1_000;
+/** How long preparing a conversation may take (Mother Claude's own deadline for a turn). */
+const PREPARE_TIMEOUT_MS = 120_000;
+/** Conversations being prepared at once, across all devices. */
+const MAX_PREPARING = 2;
+/** One try at forgetting a conversation may take this long. */
 const FORGET_TIMEOUT_MS = 5_000;
+/** Forgetting one that is still ending a turn (409) is tried again this often, for this long. */
+const FORGET_RETRY_MS = 3_000;
+const FORGET_FOR_MS = 60_000;
 
 /** Names the conversation to go on in; every answer names the one it went on in. */
 const CONVERSATION_HEADER = 'x-conversation-id';
-/** Goes on in the client folder's latest conversation with the same settings, or starts one. */
-const LATEST_CONVERSATION = 'latest';
 /** How much of an answer's `Server-Timing` header goes in the log. */
 const SERVER_TIMING_LOG_CHARS = 300;
 
 /**
+ * How much to think, tested on real users' boards (2026-12-23, Opus 5.5 at
+ * medium effort). A fresh read thought for about 350 tokens instead of 420, and
+ * a follow-up read of the same game for almost none instead of 130: with the
+ * board before it in view, most follow-ups went straight to the JSON. Both stayed
+ * as accurate as without it. The example is our own position.
+ */
+const HOW_MUCH_TO_THINK = `HOW MUCH TO THINK
+Almost every screenshot is a clear board from an app. For those, scan the rows once, top to bottom, and write the JSON straight away, with no deliberation first. The self-check is only for a real doubt: a row that does not come to 9 characters, a king that seems missing, or a glyph you cannot make out. Then look again at that spot only, fix it, and answer.
+
+EXAMPLE — the complete answer to a clear middlegame screenshot (Red at the bottom), written at once:
+{"boardDetected":true,"grid":["r.eakae.r",".........",".ch...h..","p.p.p.p.p",".........","..P......","P...P.P.P","..H.C.H..",".........","R.EAKAE.R"],"redHomeAtTop":false,"sideToMove":"unknown","confidence":0.97,"warnings":[]}`;
+
+/**
  * The system prompt of every read. It must stay byte-identical from request to
- * request: `latest` only goes on in a conversation with the same system prompt
- * (and effort and `max_tokens`), so everything that varies per read goes in the
- * message instead.
+ * request: a ready Claude Code process only serves requests with the settings
+ * it started with (the system prompt, effort, speed and `max_tokens` among
+ * them), so everything that varies per read goes in the message instead.
  */
 export const LOCAL_CLAUDE_SYSTEM_PROMPT = `${BOARD_EXTRACTION_PROMPT}
+
+${HOW_MUCH_TO_THINK}
 
 THIS CONVERSATION
 - It can hold many board reads. Each user message carries ONE new screenshot.
@@ -105,17 +124,24 @@ interface ReadSettings {
   timeZone?: string;
   /** LOCAL_CLAUDE_CLIENT_ID: the `X-Client-Id` template. */
   clientIdTemplate: string;
-  /** LOCAL_CLAUDE_READS_PER_CONVERSATION; 0 = never start fresh. */
+  /** LOCAL_CLAUDE_READS_PER_CONVERSATION; 0 = no limit. */
   readsPerConversation: number;
+  /** LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES, in ms; 0 = never. */
+  freshAfterIdleMs: number;
 }
 
-/** A folder's latest conversation, and how many reads it holds. */
-interface ConversationCount {
-  /** Unknown when a read failed before any answer in this process named it. */
-  conversationId?: string;
+/** The conversation a device's reads go on in, for its folder of the day. */
+interface DeviceConversation {
+  /** Named on each read; none until a read in it has been answered. */
+  id?: string;
+  /** The boards it holds. */
   reads: number;
-  /** A read in it ended without an answer: forget it before the folder's next read. */
-  unanswered?: boolean;
+  /** When its last read was answered. */
+  answeredAt: number;
+  /** A fresh conversation, already holding the device's last board, to go on in next. */
+  next?: { id: string; answeredAt: number };
+  /** One is being prepared. */
+  preparing?: boolean;
 }
 
 /** Where a request goes: its folder, and the conversation to go on in (none = a new one). */
@@ -137,10 +163,11 @@ interface Exchange {
 }
 
 /**
- * Which conversation a read went in, for the log: the folder's latest, or a
- * one-off one (a read without a device ID, or on an override model).
+ * Which conversation a read went in, for the log: a new one, the device's own
+ * from its earlier reads, or a one-off (a read without a device ID, or on an
+ * override model).
  */
-type ConversationUse = 'latest' | 'one-off';
+type ConversationUse = 'new' | 'continued' | 'one-off';
 
 /** A Claude API message, the answer to a request that does not stream. */
 interface ClaudeMessage {
@@ -170,6 +197,17 @@ function usageOf(message: ClaudeMessage): Record<string, number | string> | unde
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** An answer's text: the board. Thinking and any other blocks are left out. */
+function textOf(message: ClaudeMessage): string {
+  if (!Array.isArray(message.content)) return '';
+  return message.content
+    .filter((block): block is { type: 'text'; text: string } => {
+      return isRecord(block) && block.type === 'text' && typeof block.text === 'string';
+    })
+    .map((block) => block.text)
+    .join('');
+}
+
 /** The `code` of a failure this provider threw. */
 function failureCode(err: unknown): unknown {
   if (!(err instanceof HttpException)) return undefined;
@@ -192,10 +230,33 @@ function mayHoldTheTurn(exchange: Exchange): boolean {
   return !exchange.ok && errorOf(exchange.payload).code === undefined;
 }
 
-/** The answer to `GET /v1/conversations`: the models list's page shape. */
-interface ConversationPage {
-  data?: unknown;
+/**
+ * Mother Claude does not have the conversation a read named (forgotten on its
+ * side): no turn ran, so it is the one answer after which a read may go again.
+ * A tunnel's own 404 is a page, not this error.
+ */
+function isGone(exchange: Exchange): boolean {
+  return exchange.status === 404 && errorOf(exchange.payload).type === 'not_found_error';
 }
+
+/** A conversation no read has gone in yet. */
+function newConversation(): DeviceConversation {
+  return { reads: 0, answeredAt: 0 };
+}
+
+/** The intersections two reads of one image differ on. */
+function differingSquares(a: ExtractBoardStateResult, b: ExtractBoardStateResult): number {
+  const squares = (r: ExtractBoardStateResult): Map<string, string> =>
+    new Map(r.pieces.map((p) => [`${p.file},${p.rank}`, `${p.color} ${p.type}`]));
+  const [left, right] = [squares(a), squares(b)];
+  const all = new Set([...left.keys(), ...right.keys()]);
+  return [...all].filter((square) => left.get(square) !== right.get(square)).length;
+}
+
+const delay = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms).unref?.();
+  });
 
 /**
  * Vision provider backed by Mother Claude's Claude API (`POST /v1/messages` on
@@ -203,81 +264,71 @@ interface ConversationPage {
  * request's own system prompt, no Claude Code tools, no CLAUDE.md, settings,
  * hooks or MCP servers.
  *
- * **Grouping is a folder.** Every read carries an `X-Client-Id` filled in from
- * LOCAL_CLAUDE_CLIENT_ID (default `xiangqi-solver/{deviceId}/{date}`), which is
- * its folder inside Mother Claude's Clients' folder ("Tell clients apart by:
- * X-Client-Id header"). A read with a device ID also sends
- * `x-conversation-id: latest`, sending only its new image: Mother Claude goes
- * on in that folder's latest conversation with the same settings, or starts
- * one. Only read counts are kept here, so a restart changes little. Two reads
- * get a one-off conversation instead: one without a device ID (strangers are never
- * merged), and one on an override model (a second opinion on the same image,
- * which must not see the first read's answer or the day's earlier boards).
- * `latest` never picks a conversation begun without it, so a one-off leaves the
- * device's conversation alone.
- * Needs Mother Claude 0.16.3 or later; older versions refuse `latest` with a
- * 400, and those reads fall back to the cloud provider.
+ * **A folder per device and day.** Every read carries an `X-Client-Id` filled in
+ * from LOCAL_CLAUDE_CLIENT_ID (default `xiangqi-solver/{deviceId}/{date}`),
+ * which is its folder inside Mother Claude's Clients' folder ("Tell clients
+ * apart by: X-Client-Id header"). Mother Claude keeps a Claude Code process
+ * ready for the folders under `xiangqi-solver/`, and gives them their own idle
+ * time.
+ *
+ * **A device's reads share a conversation because that makes them fast.** Every
+ * board is read on its own, but a read right after one of the same game thinks
+ * for a fraction as long (tested 2026-12-23 on real boards): Claude has the
+ * position a move or two earlier, and its own reading of it, in view. A board
+ * from much earlier in the session, a worked example, or the last board handed
+ * over as text all helped no more than nothing. So a folder's reads go on in one
+ * conversation, named by its id, and it is kept short and recent:
+ * - after LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES without a read, the next one
+ *   starts fresh: an older conversation is resumed from its whole history, and
+ *   past an hour that history is cached again too (9 s and ten times the cost
+ *   on 2026-12-22);
+ * - once it holds LOCAL_CLAUDE_READS_PER_CONVERSATION reads, a fresh one is
+ *   prepared in the background by reading the last board there again, and the
+ *   device's next read goes on in that. No read waits for it: until it is ready,
+ *   reads go on in the full one.
+ *
+ * What a device's conversation is lives in memory: after a restart each device
+ * starts fresh once. Two reads get a one-off conversation instead, which leaves
+ * the device's alone: one without a device ID (strangers are never merged), and
+ * one on an override model (a second opinion on the same image, which must not
+ * see the first read's answer).
  *
  * A folder's reads run one at a time, so a device never collides with itself
  * (409) on its own conversation.
  *
- * **Starting fresh.** Once a folder's conversation holds
- * LOCAL_CLAUDE_READS_PER_CONVERSATION reads, the folder's next read first
- * forgets it (`DELETE /v1/conversations/{id}`; its transcript stays on Mother
- * Claude's computer), so that read's `latest` begins a fresh conversation and
- * a busy device's day doesn't slow down as it grows. The reads are counted in
- * memory: a restart counts again.
- *
  * **Unanswered reads.** Mother Claude keeps a turn that failed (a timeout, or
  * any error without Mother Claude's own `error.code`) in its conversation and
- * does not take it back, so a `latest` read after it would see that board,
- * unanswered, in its history. The folder's next read therefore first forgets
- * that conversation, as a full one, and begins a fresh one. Error answers never
- * name their conversation: it is the one the folder's earlier answers named,
- * or after a restart the folder's newest (`GET /v1/conversations`). While the
- * conversation is still stopping that turn (a 409), the read goes to the cloud
- * provider instead, and the next one tries again. The marks are also kept in
- * `<HINTS_DATA_DIR>/local-claude-unanswered.json` (folders as SHA-256), since
- * Mother Claude can't tell such a conversation apart and a restart before the
- * folder's next read would otherwise lose them.
+ * does not take it back, so the next read there would see that board,
+ * unanswered. The folder leaves such a conversation at once: its next read
+ * starts fresh, or goes on in the one prepared.
  *
  * **Never retried.** A read is a turn, and a turn is never sent twice: a
  * connection failure can leave one running even when this process never saw
- * its answer. A read whose conversation is busy (409) with a request this
- * process did not queue is not sent again either. AiService owns the fallback
- * to the normal cloud provider.
+ * its answer. The one exception ran no turn: a conversation Mother Claude no
+ * longer has (404 `not_found_error`), after which the read starts a fresh one.
+ * AiService owns the fallback to the normal cloud provider.
  *
  * Mutually exclusive with {@link LocalCodexVisionProvider} — see
  * `AI_LOCAL_VISION_PROVIDER`, which selects at most one of them.
  */
 @Injectable()
-export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDestroy {
+export class LocalClaudeVisionProvider implements AiVisionProvider {
   readonly name = 'local-claude';
   private readonly logger = new Logger(LocalClaudeVisionProvider.name);
 
   /** The last read queued per folder; the next one waits for it. */
   private readonly queues = new Map<string, Promise<void>>();
-  /** Per folder: its latest conversation and the reads it holds. */
-  private readonly counts = new LruCache<ConversationCount>(COUNTED_FOLDERS);
-  /** The unanswered marks again, on disk: they must outlive a restart. */
-  private readonly unanswered: UnansweredMarks;
+  /** Per folder: the conversation its next read goes on in. */
+  private readonly conversations = new LruCache<DeviceConversation>(REMEMBERED_FOLDERS);
+  /** Conversations being prepared right now (see prepareNext). */
+  private preparing = 0;
 
   constructor(
     private readonly config: ConfigService,
     private readonly errorLog: ErrorLogService,
     /** Told of every answered read; see LocalClaudeGroupingCheck. */
     @Optional() private readonly groupingCheck?: LocalClaudeGroupingCheck,
-  ) {
-    const dataDir = this.config.get<AppConfig['hints']>('app.hints')?.dataDir;
-    this.unanswered = new UnansweredMarks(
-      dataDir ? path.join(dataDir, UNANSWERED_FILE) : undefined,
-    );
-  }
-
-  /** Lets the marks being written land before the process goes. */
-  async onModuleDestroy(): Promise<void> {
-    await this.unanswered.flush();
-  }
+  ) {}
 
   async extractBoardState(input: ExtractBoardStateInput): Promise<ExtractBoardStateResult> {
     const settings = this.settingsFor(input);
@@ -288,7 +339,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
     // So does a read on an override model (the accuracy cascade's re-read): a
     // second opinion on the same image, which the device's conversation would
     // anchor to the first read's answer.
-    const latest = folderName(input.deviceId) !== undefined && !input.modelOverride?.trim();
+    const own = folderName(input.deviceId) !== undefined && !input.modelOverride?.trim();
     const clientId = resolveClientId(settings.clientIdTemplate, {
       deviceId: input.deviceId,
       date: this.today(settings.timeZone),
@@ -307,18 +358,23 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         mimeType: input.mimeType,
         // The template, not the filled-in folder: that names the device.
         clientIdTemplate: settings.clientIdTemplate,
-        conversation: latest ? 'latest' : 'one-off',
+        conversation: own ? 'device' : 'one-off',
         readsPerConversation: settings.readsPerConversation,
+        freshAfterIdleMinutes: settings.freshAfterIdleMs / 60_000,
         bearerTokenConfigured: Boolean(settings.token),
       })}`,
     );
 
-    if (!latest) {
+    if (!own) {
       const exchange = await this.post(settings, input, deadline, startedAt, { clientId });
+      // No read goes on in it, so its process need not wait to be closed for being idle.
+      if (exchange.conversationId) {
+        void this.forget(clientId, exchange.conversationId, settings, 'held a one-off read');
+      }
       return this.answer(exchange, settings, input, startedAt, 'one-off');
     }
     return this.oneAtATime(clientId, settings, input, deadline, startedAt, () =>
-      this.readLatest(clientId, settings, input, deadline, startedAt),
+      this.readInConversation(clientId, settings, input, deadline, startedAt),
     );
   }
 
@@ -338,41 +394,40 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
       timeZone: ai?.localClaudeTimeZone?.trim() || undefined,
       clientIdTemplate: ai?.localClaudeClientId?.trim() || DEFAULT_LOCAL_CLAUDE_CLIENT_ID,
       readsPerConversation: ai?.localClaudeReadsPerConversation ?? DEFAULT_READS_PER_CONVERSATION,
+      freshAfterIdleMs:
+        (ai?.localClaudeFreshAfterIdleMinutes ?? DEFAULT_FRESH_AFTER_IDLE_MINUTES) * 60_000,
     };
   }
 
-  /** A read in the folder's latest conversation. */
-  private async readLatest(
+  /** A read in the device's conversation, or the first in a fresh one. */
+  private async readInConversation(
     clientId: string,
     settings: ReadSettings,
     input: ExtractBoardStateInput,
     deadline: number,
     startedAt: number,
   ): Promise<ExtractBoardStateResult> {
-    await this.prepareConversation(clientId, settings, input, deadline, startedAt);
-    let exchange: Exchange;
-    try {
-      exchange = await this.post(settings, input, deadline, startedAt, {
-        clientId,
-        conversationId: LATEST_CONVERSATION,
-      });
-    } catch (err) {
-      // No answer in time. Mother Claude interrupts the turn but keeps it (and
-      // one that finishes anyway holds a board this process never got). A
-      // request that never reached Mother Claude (refused connection, a
-      // tunnel's error page) left nothing behind.
-      if (failureCode(err) === 'VISION_TIMEOUT') this.forgetBeforeNextRead(clientId);
-      throw err;
+    let conversation = this.conversationFor(clientId, settings);
+    let use: ConversationUse = conversation.id ? 'continued' : 'new';
+    let exchange = await this.send(clientId, conversation, settings, input, deadline, startedAt);
+    if (conversation.id && isGone(exchange)) {
+      this.logger.log(
+        `Local Claude conversation ${conversation.id} is gone; starting the folder's next one fresh.`,
+      );
+      this.drop(clientId, conversation);
+      conversation = newConversation();
+      use = 'new';
+      exchange = await this.send(clientId, conversation, settings, input, deadline, startedAt);
     }
 
     if (exchange.status === 409) {
-      // Busy with a request this process did not queue: most likely one it
-      // gave up on, still stopping. The cloud reads this board sooner than a
-      // cold one-off conversation would, and the bridge itself is fine.
-      this.forgetBeforeNextRead(clientId);
+      // Not expected: no read is sent into a conversation that may still be
+      // ending a turn. The cloud reads this board sooner than waiting here
+      // would, and the bridge itself is fine.
+      this.leave(clientId, conversation, settings, 'was busy (HTTP 409)');
       this.logger.warn(
-        "Local Claude: the folder's latest conversation is busy (HTTP 409); the cloud " +
-          "provider reads this board, and the folder's next read starts fresh.",
+        "Local Claude: the device's conversation is busy (HTTP 409); the cloud provider reads " +
+          "this board, and the folder's next read starts fresh.",
       );
       throw this.failure(
         "Local Claude: this device's conversation is busy (HTTP 409).",
@@ -384,187 +439,239 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         'read',
       );
     }
-    if (exchange.ok) this.count(clientId, exchange);
-    else if (mayHoldTheTurn(exchange)) this.forgetBeforeNextRead(clientId);
-    return this.answer(exchange, settings, input, startedAt, 'latest');
-  }
-
-  /**
-   * Marks the folder's conversation to be forgotten before its next read,
-   * because a read in it ended without an answer. Error answers never name
-   * their conversation, so it is the one the folder's earlier answers named;
-   * without one (the folder's first read since this process started failed),
-   * the next read asks Mother Claude for the folder's newest.
-   */
-  private forgetBeforeNextRead(clientId: string): void {
-    const counted = this.counts.get(clientId);
-    this.counts.set(clientId, {
-      conversationId: counted?.conversationId,
-      reads: counted?.reads ?? 0,
-      unanswered: true,
-    });
-    this.unanswered.set(clientId, counted?.conversationId);
-  }
-
-  /** Counts a read that went on in (or began) the folder's latest conversation. */
-  private count(clientId: string, exchange: Exchange): void {
-    if (!exchange.ok || !exchange.conversationId) return;
-    const counted = this.counts.get(clientId);
-    if (counted?.conversationId === exchange.conversationId) {
-      counted.reads += 1;
-      return;
+    if (exchange.ok) this.wentOn(clientId, conversation, exchange);
+    else if (mayHoldTheTurn(exchange)) {
+      this.leave(clientId, conversation, settings, 'ended a read without an answer');
     }
-    // An unanswered read this process could not place was most likely in the
-    // conversation this read went on in: forget it before the next one. One
-    // it could place is in a conversation `latest` no longer goes on in.
-    const unanswered = Boolean(counted?.unanswered && !counted.conversationId);
-    this.counts.set(clientId, {
-      conversationId: exchange.conversationId,
-      reads: 1,
-      ...(unanswered ? { unanswered } : {}),
-    });
-    if (unanswered) this.unanswered.set(clientId, exchange.conversationId);
-    else if (counted?.unanswered) this.unanswered.delete(clientId);
+    const result = this.answer(exchange, settings, input, startedAt, use);
+    if (this.isFull(conversation, settings)) {
+      void this.prepareNext(clientId, conversation, settings, input, result);
+    }
+    return result;
   }
 
-  /**
-   * Before a read, forgets the folder's conversation when a read in it ended
-   * without an answer, or once it holds LOCAL_CLAUDE_READS_PER_CONVERSATION
-   * reads, so this read's `latest` begins a fresh one.
-   *
-   * Forgetting a full conversation is best effort: the read goes ahead
-   * whatever happens. An unanswered read's conversation is not gone on in
-   * while it is still busy (stopping that turn): this read goes to the cloud
-   * provider instead, and the next one tries again.
-   */
-  private async prepareConversation(
+  /** Sends a read into `conversation`, and leaves it when no answer came in time. */
+  private async send(
     clientId: string,
+    conversation: DeviceConversation,
     settings: ReadSettings,
     input: ExtractBoardStateInput,
     deadline: number,
     startedAt: number,
-  ): Promise<void> {
-    let counted = this.counts.get(clientId);
-    if (!counted) {
-      // A read that ended without an answer before this process started.
-      const marked = this.unanswered.get(clientId);
-      if (marked === undefined) return;
-      counted = { conversationId: marked ?? undefined, reads: 0, unanswered: true };
-      this.counts.set(clientId, counted);
+  ): Promise<Exchange> {
+    try {
+      return await this.post(settings, input, deadline, startedAt, {
+        clientId,
+        conversationId: conversation.id,
+      });
+    } catch (err) {
+      // Mother Claude interrupts a turn that timed out but keeps it (and one
+      // that finishes anyway holds a board this process never got). A request
+      // that never reached Mother Claude (a refused connection, a tunnel's
+      // error page) left nothing behind.
+      if (failureCode(err) === 'VISION_TIMEOUT') {
+        this.leave(clientId, conversation, settings, 'ended a read without an answer');
+      }
+      throw err;
     }
+  }
 
-    if (counted.unanswered) {
-      const conversationId =
-        counted.conversationId ?? (await this.newestConversation(clientId, settings, deadline));
-      if (conversationId === null) {
-        // None listed: Mother Claude forgot it itself (it never answered).
-        this.counts.delete(clientId);
-        this.unanswered.delete(clientId);
-        return;
+  /** The conversation the folder's next read goes on in, or a new one. */
+  private conversationFor(clientId: string, settings: ReadSettings): DeviceConversation {
+    const current = this.conversations.get(clientId);
+    if (!current) return newConversation();
+    const idleMs = Date.now() - current.answeredAt;
+    if (settings.freshAfterIdleMs > 0 && idleMs > settings.freshAfterIdleMs) {
+      this.logger.log(
+        `Local Claude conversation ${current.id ?? '(none)'} had no read for ` +
+          `${Math.round(idleMs / 60_000)} min; starting the folder's next one fresh.`,
+      );
+      this.conversations.delete(clientId);
+      for (const id of [current.id, current.next?.id]) {
+        if (id) void this.forget(clientId, id, settings, 'had no read for a while');
       }
-      if (conversationId === undefined) return; // Could not ask: go ahead; it stays marked.
-      if (!counted.conversationId) this.unanswered.set(clientId, conversationId);
-      counted.conversationId = conversationId;
-      const outcome = await this.forget(clientId, conversationId, counted, settings, deadline);
-      if (outcome === 'forgotten') {
-        this.counts.delete(clientId);
-        this.unanswered.delete(clientId);
-      }
-      if (outcome !== 'busy') return; // 'failed': go ahead; it stays marked for the next read.
-      throw this.failure(
-        "Local Claude: this device's conversation is still ending a read that was not " +
-          'answered.',
-        'VISION_API_ERROR',
+      return newConversation();
+    }
+    if (current.next) {
+      const { id: full, reads } = current;
+      current.id = current.next.id;
+      current.answeredAt = current.next.answeredAt;
+      current.reads = 1; // The board it was prepared with.
+      current.next = undefined;
+      this.logger.log(
+        `Local Claude conversation ${full ?? '(none)'} holds ${reads} reads; the folder's ` +
+          `reads go on in ${current.id}, prepared with its last board.`,
+      );
+      if (full) void this.forget(clientId, full, settings, `holds ${reads} reads`);
+    }
+    return current;
+  }
+
+  /** Counts an answered read in `conversation`, the folder's from now on. */
+  private wentOn(clientId: string, conversation: DeviceConversation, exchange: Exchange): void {
+    if (!exchange.conversationId) return; // Mother Claude always names it.
+    if (conversation.id !== exchange.conversationId) {
+      conversation.id = exchange.conversationId;
+      conversation.reads = 0;
+    }
+    conversation.reads += 1;
+    conversation.answeredAt = Date.now();
+    this.conversations.set(clientId, conversation);
+  }
+
+  /** Stops going on in `conversation`; the one prepared, if any, takes over. */
+  private leave(
+    clientId: string,
+    conversation: DeviceConversation,
+    settings: ReadSettings,
+    why: string,
+  ): void {
+    this.drop(clientId, conversation);
+    if (conversation.next) {
+      // Prepared from an answered board, so it holds no unanswered one.
+      const { id, answeredAt } = conversation.next;
+      this.conversations.set(clientId, { id, reads: 1, answeredAt });
+    }
+    if (conversation.id) void this.forget(clientId, conversation.id, settings, why);
+  }
+
+  private drop(clientId: string, conversation: DeviceConversation): void {
+    if (this.conversations.get(clientId) === conversation) this.conversations.delete(clientId);
+  }
+
+  private isFull(conversation: DeviceConversation, settings: ReadSettings): boolean {
+    return (
+      settings.readsPerConversation > 0 &&
+      conversation.reads >= settings.readsPerConversation &&
+      !conversation.next &&
+      !conversation.preparing &&
+      this.preparing < MAX_PREPARING
+    );
+  }
+
+  /**
+   * Reads the device's last board again in a conversation of its own, which the
+   * device's next read then goes on in, so that read has the position before
+   * its own in view although it starts a short conversation. In the background:
+   * reads go on in the full conversation until this one is ready, and when it
+   * fails, the next read there tries again. Its answer is compared with the one
+   * the user got: two independent reads of one image, which makes every full
+   * conversation a small accuracy check.
+   */
+  private async prepareNext(
+    clientId: string,
+    conversation: DeviceConversation,
+    settings: ReadSettings,
+    input: ExtractBoardStateInput,
+    board: ExtractBoardStateResult,
+  ): Promise<void> {
+    conversation.preparing = true;
+    this.preparing += 1;
+    const startedAt = Date.now();
+    try {
+      const exchange = await this.post(
         settings,
         input,
+        startedAt + PREPARE_TIMEOUT_MS,
         startedAt,
-        { conversationBusy: true },
-        'read',
+        { clientId },
+        { quiet: true },
       );
-    }
-
-    const { conversationId } = counted;
-    const limit = settings.readsPerConversation;
-    if (!conversationId || limit <= 0 || counted.reads < limit) return;
-    const outcome = await this.forget(clientId, conversationId, counted, settings, deadline);
-    if (outcome === 'forgotten') {
-      this.counts.delete(clientId);
-    } else if (outcome === 'failed') {
-      // Refused (no key through a tunnel, say) or unreachable: go on in this
-      // conversation, and try again after another round of reads. A busy one
-      // (still ending its last turn) is tried again at the next read.
-      counted.reads = 0;
-    }
-  }
-
-  /**
-   * The folder's newest conversation (`GET /v1/conversations?limit=1`, newest
-   * first): its id; `null` when the folder lists none (Mother Claude forgets a
-   * conversation that never answered by itself); `undefined` when Mother
-   * Claude could not be asked. Never throws.
-   */
-  private async newestConversation(
-    clientId: string,
-    settings: ReadSettings,
-    deadline: number,
-  ): Promise<string | null | undefined> {
-    const budgetMs = Math.min(FORGET_TIMEOUT_MS, deadline - Date.now());
-    if (budgetMs <= 0) return undefined;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), budgetMs);
-    timeout.unref?.();
-    const unlisted = "Local Claude could not list the folder's conversations to forget one";
-    try {
-      const response = await fetch(`${settings.baseUrl}/v1/conversations?limit=1`, {
-        method: 'GET',
-        headers: this.headersFor(settings, { clientId }),
-        signal: controller.signal,
-      });
-      const payload = parseJson(await response.text());
-      const page = isRecord(payload) ? (payload as ConversationPage) : undefined;
-      if (response.ok && Array.isArray(page?.data)) {
-        const [newest] = page.data as unknown[];
-        return isRecord(newest) && typeof newest.id === 'string' && newest.id ? newest.id : null;
+      const again = this.boardIn(exchange);
+      const id = exchange.conversationId;
+      if (!exchange.ok || !id || !again) {
+        const error = errorOf(exchange.payload);
+        this.logger.warn(
+          'Local Claude warm-up failed: ' +
+            `${JSON.stringify({
+              status: exchange.status,
+              ...(exchange.ok ? { reason: 'no board in the answer' } : { error: error.type }),
+              elapsedMs: Date.now() - startedAt,
+            })}. Reads go on in the full conversation; trying again after the next one.`,
+        );
+        if (id) void this.forget(clientId, id, settings, 'was not a usable warm-up');
+        return;
       }
-      const error = errorOf(payload);
-      this.logger.warn(
-        `${unlisted} with an unanswered read (HTTP ${response.status}, ` +
-          `${error.code ?? error.type ?? 'unknown_error'}): ` +
-          `${(error.message ?? 'No error detail.').slice(0, 200)} Trying again at the next read.`,
+      const differs = differingSquares(board, again);
+      const usage = isRecord(exchange.payload) ? usageOf(exchange.payload) : undefined;
+      this.logger.log(
+        `Local Claude warm-up completed: ${JSON.stringify({
+          baseUrl: settings.baseUrl,
+          conversationId: id,
+          elapsedMs: Date.now() - startedAt,
+          ...(exchange.serverTiming ? { serverTiming: exchange.serverTiming } : {}),
+          ...(usage ? { usage } : {}),
+          differingSquares: differs,
+        })}`,
       );
-      return undefined;
+      if (differs > 0) {
+        this.logger.warn(
+          `Local Claude read one board two ways: ${differs} square(s) differ between the read ` +
+            `the user got and the warm-up's.`,
+        );
+      }
+      const next = { id, answeredAt: Date.now() };
+      if (this.conversations.get(clientId) === conversation) conversation.next = next;
+      // The full one was left meanwhile (a failed read); nothing has replaced it yet.
+      else if (!this.conversations.get(clientId)) {
+        this.conversations.set(clientId, { ...next, reads: 1 });
+      } else void this.forget(clientId, id, settings, 'was no longer needed');
     } catch (err) {
       this.logger.warn(
-        `${unlisted} with an unanswered read: ${JSON.stringify(describeFetchError(err))}. ` +
-          'Trying again at the next read.',
+        `Local Claude warm-up failed: ${JSON.stringify(describeFetchError(err))}. Reads go on ` +
+          'in the full conversation; trying again after the next one.',
       );
-      return undefined;
     } finally {
-      clearTimeout(timeout);
+      conversation.preparing = false;
+      this.preparing -= 1;
+    }
+  }
+
+  /** The board an answer holds, without logging anything about a bad one. */
+  private boardIn(exchange: Exchange): ExtractBoardStateResult | undefined {
+    if (!exchange.ok || !isRecord(exchange.payload)) return undefined;
+    try {
+      return parseVisionResponse(textOf(exchange.payload as ClaudeMessage));
+    } catch {
+      return undefined;
     }
   }
 
   /**
-   * `DELETE /v1/conversations/{id}` in the read's folder: Mother Claude forgets
-   * the conversation (its record goes and its process closes, its transcript
-   * stays), so the folder's next `latest` begins a new one. Its own 404 means
-   * the conversation is already gone. Never throws.
+   * `DELETE /v1/conversations/{id}`, in the background: Mother Claude forgets
+   * the conversation and closes its process (its transcript stays). One still
+   * ending a turn (409) is tried again for a while; its own 404 means it is
+   * gone already. Never throws, and no read waits for it: left alone, the
+   * conversation closes once it is idle.
    */
   private async forget(
     clientId: string,
     conversationId: string,
-    counted: ConversationCount,
     settings: ReadSettings,
-    deadline: number,
-  ): Promise<'forgotten' | 'busy' | 'failed'> {
-    const { reads, unanswered } = counted;
-    const why = unanswered ? 'ended a read without an answer' : `holds ${reads} reads`;
-    const budgetMs = Math.min(FORGET_TIMEOUT_MS, deadline - Date.now());
-    if (budgetMs <= 0) return 'busy';
+    why: string,
+  ): Promise<void> {
+    const giveUpAt = Date.now() + FORGET_FOR_MS;
+    let outcome = await this.tryForget(clientId, conversationId, settings);
+    while (outcome === 'busy' && Date.now() + FORGET_RETRY_MS < giveUpAt) {
+      await delay(FORGET_RETRY_MS);
+      outcome = await this.tryForget(clientId, conversationId, settings);
+    }
+    if (outcome !== 'forgotten') {
+      this.logger.warn(
+        `Local Claude could not forget conversation ${conversationId}, which ${why} ` +
+          `(${outcome === 'busy' ? 'still busy' : outcome}); it closes once idle.`,
+      );
+    }
+  }
 
+  /** One try at {@link forget}: `forgotten`, `busy` (409), or why it failed. */
+  private async tryForget(
+    clientId: string,
+    conversationId: string,
+    settings: ReadSettings,
+  ): Promise<string> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), budgetMs);
+    const timeout = setTimeout(() => controller.abort(), FORGET_TIMEOUT_MS);
     timeout.unref?.();
     try {
       const response = await fetch(
@@ -576,28 +683,13 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         },
       );
       const error = errorOf(parseJson(await response.text()));
-      // Mother Claude's own 404: already gone (deleted on its HTTP API page).
       if (response.ok || (response.status === 404 && error.type === 'not_found_error')) {
-        this.logger.log(
-          `Local Claude conversation ${conversationId} ${why}; ` +
-            "starting the folder's next one fresh.",
-        );
         return 'forgotten';
       }
       if (response.status === 409) return 'busy';
-      this.logger.warn(
-        `Local Claude could not forget conversation ${conversationId} to start a fresh one ` +
-          `(HTTP ${response.status}, ${error.code ?? error.type ?? 'unknown_error'}): ` +
-          `${(error.message ?? 'No error detail.').slice(0, 200)} Going on in it; trying ` +
-          (unanswered ? 'again at the next read.' : 'again after another round of reads.'),
-      );
-      return 'failed';
+      return `HTTP ${response.status}, ${error.code ?? error.type ?? 'unknown_error'}`;
     } catch (err) {
-      this.logger.warn(
-        `Local Claude could not forget conversation ${conversationId} to start a fresh one: ` +
-          `${JSON.stringify(describeFetchError(err))}. Going on in it.`,
-      );
-      return 'failed';
+      return JSON.stringify(describeFetchError(err));
     } finally {
       clearTimeout(timeout);
     }
@@ -676,6 +768,8 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
     deadline: number,
     startedAt: number,
     target: Target,
+    /** `quiet`: a request no user waits for (a warm-up) logs its own failure. */
+    { quiet = false }: { quiet?: boolean } = {},
   ): Promise<Exchange> {
     const endpoint = `${settings.baseUrl}/v1/messages`;
     const remainingMs = deadline - Date.now();
@@ -702,13 +796,15 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
           : `Local Claude request error: ${err instanceof Error ? err.message : String(err)}`,
         code: timedOut ? 'VISION_TIMEOUT' : 'VISION_API_ERROR',
       });
-      this.logFailure('local-claude', input, settings.model, err, {
-        endpoint,
-        timeoutMs: settings.timeoutMs,
-        elapsedMs: Date.now() - startedAt,
-        timedOut,
-        networkError: describeFetchError(err),
-      });
+      if (!quiet) {
+        this.logFailure('local-claude', input, settings.model, err, {
+          endpoint,
+          timeoutMs: settings.timeoutMs,
+          elapsedMs: Date.now() - startedAt,
+          timedOut,
+          networkError: describeFetchError(err),
+        });
+      }
       throw failure;
     }
 
@@ -733,16 +829,18 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
           : `Local Claude returned an unreadable body (HTTP ${response.status}).`,
         code: timedOut ? 'VISION_TIMEOUT' : 'VISION_API_ERROR',
       });
-      this.logFailure('local-claude', input, settings.model, err, {
-        endpoint,
-        timeoutMs: settings.timeoutMs,
-        elapsedMs: Date.now() - startedAt,
-        timedOut,
-        status: response.status,
-        responseError: describeFetchError(err),
-        // A tunnel's own error page (an offline ngrok endpoint, say) says why.
-        ...(text ? { bodySnippet: text.replace(/\s+/g, ' ').trim().slice(0, 300) } : {}),
-      });
+      if (!quiet) {
+        this.logFailure('local-claude', input, settings.model, err, {
+          endpoint,
+          timeoutMs: settings.timeoutMs,
+          elapsedMs: Date.now() - startedAt,
+          timedOut,
+          status: response.status,
+          responseError: describeFetchError(err),
+          // A tunnel's own error page (an offline ngrok endpoint, say) says why.
+          ...(text ? { bodySnippet: text.replace(/\s+/g, ' ').trim().slice(0, 300) } : {}),
+        });
+      }
       throw failure;
     } finally {
       clearTimeout(timeout);
@@ -859,13 +957,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
       );
     }
 
-    // Thinking and any other blocks are left out: the board is in the text.
-    const text = message.content
-      .filter((block): block is { type: 'text'; text: string } => {
-        return isRecord(block) && block.type === 'text' && typeof block.text === 'string';
-      })
-      .map((block) => block.text)
-      .join('');
+    const text = textOf(message);
     if (!text.trim()) {
       throw this.failure(
         'Local Claude returned an empty response.',

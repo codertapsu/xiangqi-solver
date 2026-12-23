@@ -52,6 +52,12 @@ for path in ("/root/.pm2/logs/xiangqi-backend-out.log", "/root/.pm2/logs/xiangqi
                                  clean(j.get("serverTiming") or "")]))
             elif msg.startswith("Local Claude conversation "):
                 print("\t".join(["rotation", iso, "-", h(msg.split()[3]), "-", clean(msg.split(" ", 4)[-1][:100])]))
+            elif msg.startswith("Local Claude warm-up completed: "):
+                j = json.loads(msg.split(": ", 1)[1])
+                print("\t".join(["warmup", iso, str(j.get("elapsedMs")), h(j.get("conversationId")), "-",
+                                 clean(f"differs {j.get('differingSquares')} {j.get('serverTiming') or ''}")]))
+            elif msg.startswith(("Local Claude warm-up failed", "Local Claude read one board two ways")):
+                print("\t".join([f"{ctx}:{lvl}", iso, "-", "-", "-", clean(msg[:200])]))
             elif msg.startswith("Local Claude failure: "):
                 j = json.loads(msg.split(": ", 1)[1])
                 why = f"{j.get('category')} {j.get('status', '')} {j.get('errorCode') or j.get('errorType') or ''}"

@@ -82,7 +82,16 @@ for raw in lines:
     elif "Starting Nest application" in msg:
         print("ALERT RESTART", when)
     elif msg.startswith("Local Claude conversation "):
+        # Full (the prepared one takes over), or no read for LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES.
         print("ROTATION", when, h(msg.split()[3]), msg.split(" ", 4)[-1][:80])
+    elif msg.startswith("Local Claude warm-up completed: "):
+        # The next conversation, prepared with a device's last board (no user waited).
+        j = json.loads(msg.split(": ", 1)[1])
+        print("WARMUP", when, j.get("elapsedMs"), h(j.get("conversationId")), "differs", j.get("differingSquares"))
+    elif msg.startswith("Local Claude warm-up failed"):
+        print("ALERT WARMUP", when, msg[:300])
+    elif msg.startswith("Local Claude read one board two ways"):
+        print("TWOWAYS", when, msg[:200])
     elif msg.startswith("Local Claude could not"):
         print("ALERT FORGET", when, msg[:300])
 lines, err_new = new_lines(ERR, err_off)
