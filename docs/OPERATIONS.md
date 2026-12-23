@@ -22,7 +22,7 @@ the server's API can't answer, only the cloud provider does (§5).
 ```
 app ──HTTP──▶ backend (PM2 "xiangqi-backend", public port 3000)
                  │  POST http://127.0.0.1:5612/v1/messages
-                 │  X-Client-Id: xiangqi-solver/<device>/<date>, x-conversation-id: latest
+                 │  X-Client-Id: xiangqi-solver/<device>/<date>, x-conversation-id: <the device's>
                  ▼
               Claude API (Mother Claude's HTTP API server, Docker "mc-api-test")
                  │  any failure, a pause, or more than 4 reads at once
@@ -53,7 +53,8 @@ them):
 | `AI_LOCAL_VISION_HEDGE_MS` | `10000`: a read the API hasn't answered in 10 s also goes to the cloud, and the first board wins (§9) |
 | `LOCAL_CLAUDE_URL` | `http://127.0.0.1:5612` |
 | `LOCAL_CLAUDE_TOKEN` | the key in `/root/mc-api-test/api-key` (compare by fingerprint, §5) |
-| `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then the device's next read starts fresh |
+| `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then a fresh conversation takes over, prepared in the background with the device's last board (§10) |
+| `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` | `30` (the default, not in `.env`): after 30 minutes without a read, a device's next one starts fresh (§10) |
 | `LOCAL_CLAUDE_TIMEOUT_MS` | `180000` (the JSON endpoints cap a read at 40 s) |
 | `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `claude-opus-5-5` (`opus[1m]` until 2026-12-22, §9) / `medium` (`high` until 2026-12-20, §9) / `16384` |
 | `LOCAL_CLAUDE_SPEED` | `fast` since 2026-12-20 14:46 UTC: Opus's fast output, paid from the Claude account's usage credits (§9) |
@@ -166,8 +167,12 @@ so `less -R` shows them cleanly.
 | `Starting Nest application` | The backend (re)started. |
 | `Local Claude request started: {…}` | A read is going out: model, effort, speed, image bytes, timeout. |
 | `Local Claude request completed: {…}` | Answered. `elapsedMs` is the backend's time from request to parsed board; `serverTiming` is where the API spent it (§3.2); `usage` is the answer's tokens (`input`, `cacheWrite`, `cacheRead`, `output`) and the `speed` it really ran at. |
-| `Local Claude conversation <id> holds 20 reads; starting the folder's next one fresh.` | Rotation. Expected after every 20 reads of a device's day. |
-| `[LocalClaudeGroupingCheck] …` | The grouping check (README → *The grouping is checked*). `keeps reads apart by device` is good; a **WARN** means every device shares one conversation. |
+| `Local Claude conversation <id> holds 20 reads; the folder's reads go on in <id>, prepared with its last board.` | The handover after 20 reads of a device (§10). |
+| `Local Claude conversation <id> had no read for 45 min; starting the folder's next one fresh.` | A device came back after a pause (§10). |
+| `Local Claude warm-up completed: {…}` | A device's next conversation is ready: its last board was read again there, in the background. `differingSquares` compares the two readings; `usage` is what it cost. |
+| **WARN** `Local Claude warm-up failed: …` | Reads go on in the full conversation, and the next one tries again. |
+| **WARN** `Local Claude read one board two ways: N square(s) differ …` | The user's reading and the warm-up's disagree, so one of them is wrong. Now and then is expected (hard photos); often is an accuracy problem. |
+| `[LocalClaudeGroupingCheck] …` | The grouping check (README → *The grouping is checked*). `keeps reads apart by device` is good; a **WARN** means reads lose the ready process and the 30-minute idle time (§3.2). Boards don't mix either way: each read names its device's conversation. |
 | `[LocalVisionGate] Local vision failed (…); reads go to the cloud provider for N s …` | Paused after a failure. `Local vision answers again after …` means it resumed. |
 | `[AiService] Vision extraction via "local-claude" failed; falling back to "…": …` | That read went to the cloud provider. With `, which is already reading` it failed after the hedge had started (below). |
 | `[AiService] Local Claude has not answered after 10 s; asking apikeyfun too.` | The hedge (§9): the cloud provider reads the same screenshot too. |
@@ -175,7 +180,7 @@ so `less -R` shows them cleanly.
 | `[AiService] Hedge: … found no board; waiting for …` | One reader answered without a usable board, so the other one's board is used if it finds one. |
 | **WARN** `Hedge: apikeyfun failed while …` / `Local Claude failed after apikeyfun had answered: …` / `Hedge: neither … found a board (…)` | One side of a hedge failed: the cloud's (its key or credit), or the local read after the user already had a board. |
 | `Local Claude failure: {…}` (error log) | The failure itself: category, status, `errorCode`, `timedOut`. |
-| `Local Claude could not forget conversation …` | A rotation's delete failed. The read went ahead, and the delete is tried again later. |
+| `Local Claude could not forget conversation …` | A conversation the backend is done with couldn't be deleted. Harmless: its process closes once it is idle. |
 | `[AllExceptionsFilter] GET /… -> 404` for `/`, `/etc/passwd`, `/@vite/client` … | Internet scanners trying common exploits: expected, and answered 404. |
 
 The read lines carry no device IDs, keys, images or user addresses. Conversation IDs do
@@ -202,11 +207,11 @@ for `xiangqi-solver/`, and a conversation's own process stays up for 30 idle min
 - **A new conversation** takes the ready process: `open` about 0.06 s and `start` about
   0.1 s. Starting one instead takes `open` about 0.3 s and `start` 0.1–0.6 s. Only the
   first read after the API restarts starts one.
-- **A conversation picking up after 30 idle minutes:** about 3 s more, because Claude Code
-  reloads the conversation's history first. On 2026-12-15 such a read took 6.6 s, against
-  about 3.5 s for that device's other reads.
+- **After 30 idle minutes** the backend starts a fresh conversation (§10) instead of going
+  back to the old one, which would first reload its whole history: 6.6 s on 2026-12-15, and
+  9.4 s on 2026-12-22, past the hour the prompt cache lasts.
 
-`gen` depends on the board. In the test (§8), every image showed the start position, so
+`gen` depends on the board. In the test (§8, at standard speed), every image showed the start position, so
 after a conversation's first read the answers came in about 1.2 s. A real game's boards
 take about 3 s, as first reads do. Real users' later reads therefore take about 4 s,
 not the test's 2 s.
@@ -338,7 +343,9 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | Line | Meaning |
 | --- | --- |
 | `READ <time> <ms> <conversation> <serverTiming>` | One answered read: when, the backend's time, the conversation's hash, and §3.2's breakdown. |
-| `ROTATION …` | A conversation reached 20 reads and was deleted, as intended. |
+| `ROTATION …` | A device's conversation was full (20 reads) and the prepared one took over, or it started fresh after a pause (§10). |
+| `WARMUP <time> <ms> <conversation> differs <n>` | A device's next conversation was prepared; `differs 0` means both readings of its last board agree. |
+| `TWOWAYS …` | They don't agree (§3.1). |
 | `GROUPING …` / `GATE …` | The grouping check's and the pause's ordinary log lines. |
 | `HEDGE …` | A slow read also asked the cloud, and who answered first (§3.1, §9). |
 | `HOST health=… avail=…MB swap=…MB load=… container='running restarting restarts' claude='…'` | The 5-minute server check. `container='true false 0'` and `claude='ready (… left)'` are good; the time left is the sign-in's (§3.4). |
@@ -350,9 +357,10 @@ pgrep -fl watch-local-claude.py                              # is it running?
 | `ALERT FALLBACK` | A read went to the cloud provider | Read the reason in the line. One timeout is usually a cold start. Repeats mean §3.4 or the container. |
 | `ALERT FAILURE` | `Local Claude failure` in the error log | `errorCode` names it: `claude_login_required` is §3.4; `api_key_required` / `invalid_api_key` means the key and token differ (§2); a timeout means slow or stuck. Without a code, the status and words are Claude's own (§3.4): a 403 `permission_error` (a 500 `api_error` before 2026-12-16) saying Claude Code *can't use your Claude subscription* is the plan. |
 | `ALERT GATE` | The backend paused local reads after a failure | Same as above. It resumes by itself once the API answers. |
-| `ALERT GROUPING` | Reads aren't kept apart by device, or the check couldn't run | `mother-claude-server status` must say `clients grouped by: header`. Otherwise ask Mother Claude. |
+| `ALERT GROUPING` | Reads aren't filed per device, so they lose the ready process (§3.2), or the check couldn't run | `mother-claude-server status` must say `clients grouped by: header`. Otherwise ask Mother Claude. |
 | `ALERT RESTART` | The backend restarted | Expected after a deploy or switch. Otherwise check the error log for a crash. |
-| `ALERT FORGET` | A rotation's delete failed | Harmless once. Repeats mean the key or the API (§2). |
+| `ALERT WARMUP` | Preparing a device's next conversation failed | Harmless once: the next read tries again. Repeats: read it like `ALERT FAILURE`. |
+| `ALERT FORGET` | A finished conversation couldn't be deleted | Harmless: it closes once idle. Repeats mean the key or the API (§2). |
 | `ALERT HEDGE` | One side of a hedge failed (§3.1) | The cloud's: check `logs/<date>.log` for its error (key, credit). The local one: read it like `ALERT FAILURE`. |
 | `ALERT HEALTH` | `/api/health` didn't answer 200 | `pm2 logs xiangqi-backend`; is the process up? |
 | `ALERT MEMORY` | Under 800 MB available | `free -m`, `docker stats --no-stream`. Don't stop other apps. |
@@ -506,8 +514,8 @@ in fragmented memory gets only part of its huge pages, and now keeps it that way
 
 - **Scanners** hit the public port 3000 all day and get 404s (§3.1). The API's ports
   listen on 127.0.0.1 only.
-- **A read after 10 quiet minutes** starts Claude Code: about 0.8 s more for a new
-  conversation, and about 3 s more when a conversation picks up again (§3.2).
+- **A device's first read after 30 quiet minutes** starts a fresh conversation on the ready
+  process: about 2 s, against 1.1 s for the reads after it (§10).
 - **Conversations grow** by about 2.2k input tokens a read. Rotation at 20 reads keeps
   that bounded, and reads 15–20 measured as fast as reads 2–14.
 
@@ -706,3 +714,55 @@ standard price, and on a Claude plan all of it is paid from the account's usage 
   - **What to look for:** `usage.speed` in its `request completed` line, and the
     `model` of its answer in the conversation's transcript. A model change also means
     re-testing accuracy (the test above used Opus 5.5).
+
+---
+
+## 10. Faster reads: short conversations (2026-12-23)
+
+**Why keep a conversation at all.** Every board is read on its own. But when the read
+before it was the same game a move or two earlier, Claude thinks for a fraction as long,
+and thinking and writing are most of a read's time. Real users' screenshots were read
+again to find out what helps (Opus 5.5, effort `medium` unless said, standard speed; the
+test copies were deleted afterwards):
+
+| Read | Thinking, median | Ordinary boards exact |
+| --- | --- | --- |
+| Fresh, the old prompt | 424 tokens | 39 of 40 |
+| Fresh, the new prompt | 371 | 40 of 40 |
+| Fresh, effort `low` | 249–286 | 43 of 59, wrong at about 90% confidence |
+| Fresh, after a worked example (an image, or a whole conversation) | 404–519 | 31 of 32 |
+| Fresh, told the last board as text | 358 | 12 of 12, but a wrong board misled 1 of 12 |
+| After a board at least 5 reads earlier in the session | 326 | 5 of 5 |
+| After the board before it, the old prompt | 130 | 12 of 12 |
+| After the board before it, the new prompt | **0** | 15 of 16 |
+
+- **Only the last position helps**, and only in a real conversation, where Claude also has
+  its own reading of it. Older boards, examples and text hints did not.
+- **The one miss** after the last board (2 squares) was a photo the old prompt also misread
+  in 1 of 4 tries.
+- **Hard photos** take as long as before, and vary as much between two runs of one prompt as
+  between prompts (1–2 of 5 exact each time).
+- **An image shrunk to 576 px** was no quicker and no better.
+
+**What production does since 2026-12-23 03:24 UTC:**
+
+- **The prompt says how much to think:** most screenshots are clear app boards, to be
+  written down at once, with an example answer. A follow-up is now usually just the board:
+  about 121 tokens, against 200–240 before.
+- **The next conversation is ready before it is needed.** Once a device's conversation holds
+  20 reads, the backend reads its last board again in a new conversation, in the background.
+  The device's next read goes on there, so nobody waits for a conversation's slower first
+  read. Until it is ready, reads go on in the full one.
+- **After 30 minutes without a read, a device starts fresh** (§3.2).
+- **Measured in production** at fast speed on our own drawn game: 2.0 s for a first read on
+  the ready process (2.4 s when Claude Code had to start), then 1.0–1.15 s a read. Real
+  users' follow-ups took about 1.4 s before.
+
+**Costs.** A warm-up is one more read in 20 (about $0.04, +5%). Starting fresh after a long
+pause saves up to $0.60 a time.
+
+**Changing it.** `LOCAL_CLAUDE_READS_PER_CONVERSATION=0` and
+`LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES=0` in the server `.env` turn the two rules off, which
+leaves one conversation per device and day. The prompt is `LOCAL_CLAUDE_SYSTEM_PROMPT` in
+`local-claude.provider.ts`: a change starts a new ready process with the next read. The build
+before all this is `/opt/xiangqi-solver/backups/2026-12-23-before-short-conversations/`.
