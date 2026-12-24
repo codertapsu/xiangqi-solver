@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -52,6 +53,13 @@ class OverlayService : Service() {
     private lateinit var layoutParams: WindowManager.LayoutParams
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** The widget is off the screen for a capture (see [hideForCapture]). */
+    private var hiddenForCapture = false
+    private val restoreOverlay = Runnable {
+        hiddenForCapture = false
+        overlayView?.alpha = 1f
+    }
     private var regionOverlay: RegionSelectionOverlay? = null
 
     // Drag bookkeeping.
@@ -272,12 +280,57 @@ class OverlayService : Service() {
     // --- Analyze + result panel ---
 
     private fun onAnalyze() {
+        if (hiddenForCapture) return // A second tap while a capture is being taken.
         // Collapse transient UI, show the busy animation, and trigger one capture.
         setMenuExpanded(false)
         collapseResult()
         setLoading(true)
-        ScreenCaptureService.captureOnce(applicationContext)
         SolverEventBus.emit(Constants.EVENT_OVERLAY_ACTION_ANALYZE)
+        // The widget usually sits on the board: the last move's panel and the
+        // buttons would cover pieces, and the vision model would have to guess them.
+        hideForCapture { notBeforeNanos ->
+            ScreenCaptureService.captureOnce(
+                applicationContext,
+                notBeforeNanos,
+                MainActivity.sharedScreenBounds(),
+                onFrameTaken = ::showAfterCapture,
+            )
+        }
+    }
+
+    /**
+     * Makes the whole widget invisible and calls [onHidden] once a frame without
+     * it has been drawn, with the moment before that frame (`System.nanoTime()`):
+     * no older picture of the screen can be without the widget. Changing a view
+     * only takes effect with the next drawn frame, and the screen shows it a
+     * frame or two after that, so a capture taken right away still has the
+     * widget in it. It comes back through [showAfterCapture], or by itself.
+     */
+    private fun hideForCapture(onHidden: (Long) -> Unit) {
+        val view = overlayView
+        if (view == null) {
+            onHidden(System.nanoTime())
+            return
+        }
+        hiddenForCapture = true
+        mainHandler.postDelayed(restoreOverlay, Constants.CAPTURE_HIDE_MAX_MS)
+        // Alpha, not visibility: the window stays, so nothing animates or moves.
+        view.alpha = 0f
+        // Callbacks run before their frame is drawn: the first comes before the
+        // frame without the widget, the second after it.
+        val choreographer = Choreographer.getInstance()
+        choreographer.postFrameCallback {
+            val beforeHiddenFrame = System.nanoTime()
+            choreographer.postFrameCallback { onHidden(beforeHiddenFrame) }
+        }
+    }
+
+    /** The frame is taken: puts the widget back. Safe to call from any thread. */
+    private fun showAfterCapture() {
+        mainHandler.post {
+            mainHandler.removeCallbacks(restoreOverlay)
+            restoreOverlay.run()
+        }
     }
 
     private fun setLoading(loading: Boolean) {
@@ -405,6 +458,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(restoreOverlay)
         regionOverlay?.dismiss()
         regionOverlay = null
         if (instance === this) instance = null

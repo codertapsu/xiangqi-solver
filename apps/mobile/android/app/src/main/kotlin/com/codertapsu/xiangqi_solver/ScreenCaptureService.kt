@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -20,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -137,21 +139,26 @@ class ScreenCaptureService : Service() {
         captureHandler = Handler(thread.looper)
     }
 
+    /**
+     * The whole screen, in its current rotation. Not `currentWindowMetrics`: in
+     * split screen, a service gets our activity's part of it from there.
+     */
     @Suppress("DEPRECATION")
-    private fun computeDisplayMetrics() {
+    private fun screenBounds(): Rect {
         val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
-            width = bounds.width()
-            height = bounds.height()
-            density = resources.displayMetrics.densityDpi
-        } else {
-            val metrics = DisplayMetrics()
-            windowManager.defaultDisplay.getRealMetrics(metrics)
-            width = metrics.widthPixels
-            height = metrics.heightPixels
-            density = metrics.densityDpi
+            return windowManager.maximumWindowMetrics.bounds
         }
+        val metrics = DisplayMetrics()
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+    }
+
+    private fun computeDisplayMetrics() {
+        val bounds = screenBounds()
+        width = bounds.width()
+        height = bounds.height()
+        density = resources.displayMetrics.densityDpi
         // Guard against pathological zero sizes.
         if (width <= 0) width = 1080
         if (height <= 0) height = 1920
@@ -176,10 +183,21 @@ class ScreenCaptureService : Service() {
     /**
      * Grab one frame and report it through [SolverEventBus]. Runs the actual
      * pixel work on the capture thread so we never block the main thread.
+     *
+     * With [notBeforeNanos] (`System.nanoTime()`), the frame is one composed
+     * after that moment: the overlay asks for one drawn since it hid itself.
+     * [ownWindow] is our app's own part of a split screen, left out of the
+     * picture. [onFrameTaken] runs once the pixels are copied, or the capture
+     * failed.
      */
-    fun captureOnce() {
+    fun captureOnce(
+        notBeforeNanos: Long = 0L,
+        ownWindow: Rect? = null,
+        onFrameTaken: () -> Unit = {},
+    ) {
         val handler = captureHandler
         if (!started || handler == null) {
+            onFrameTaken()
             SolverEventBus.emit(
                 Constants.EVENT_SCREENSHOT_FAILED,
                 mapOf(
@@ -192,7 +210,12 @@ class ScreenCaptureService : Service() {
         // Event path: a screenshotCaptured/screenshotFailed event is emitted so
         // Dart can upload. This is the SINGLE source of an upload for an overlay
         // "Analyze" tap.
-        handler.post { captureFrameInternal(emit = true) }
+        val capture = Runnable {
+            captureFrameInternal(emit = true, notBeforeNanos, ownWindow, onFrameTaken)
+        }
+        val settleMs = if (notBeforeNanos > 0L) Constants.CAPTURE_SETTLE_MS else 0L
+        // False when the thread is already quitting: the widget must still come back.
+        if (!handler.postDelayed(capture, settleMs)) onFrameTaken()
     }
 
     /**
@@ -239,18 +262,31 @@ class ScreenCaptureService : Service() {
      * Core capture: acquire the latest image, copy into a bitmap, detect a black
      * frame, persist a downscaled JPEG, and emit the matching event. Always returns a result.
      */
-    private fun captureFrameInternal(emit: Boolean): CaptureResult {
-        val reader = imageReader
-            ?: return failure(Constants.REASON_NOT_READY, Constants.ERROR_NO_SERVICE, emit)
-
+    private fun captureFrameInternal(
+        emit: Boolean,
+        notBeforeNanos: Long = 0L,
+        ownWindow: Rect? = null,
+        onFrameTaken: () -> Unit = {},
+    ): CaptureResult {
         var image: Image? = null
-        try {
-            image = reader.acquireLatestImage()
+        val full = try {
+            val reader = imageReader
+                ?: return failure(Constants.REASON_NOT_READY, Constants.ERROR_NO_SERVICE, emit)
+            image = acquireFrame(reader, notBeforeNanos)
             if (image == null) {
                 return failure("No frame available yet", Constants.ERROR_CAPTURE_FAILED, emit)
             }
-            val full = imageToBitmap(image)
+            imageToBitmap(image)
                 ?: return failure("Could not decode frame", Constants.ERROR_CAPTURE_FAILED, emit)
+        } catch (t: Throwable) {
+            return failure(t.message ?: "Unexpected capture error", Constants.ERROR_CAPTURE_FAILED, emit)
+        } finally {
+            image?.close()
+            // Before the slower work below, so the widget is gone only briefly.
+            onFrameTaken()
+        }
+
+        try {
 
             if (isEffectivelyBlank(full)) {
                 full.recycle()
@@ -260,8 +296,13 @@ class ScreenCaptureService : Service() {
             }
 
             // Crop to the user's focus area (if one is set), so only the board
-            // region is sent to the backend.
-            val bitmap = cropToRegion(full)
+            // region is sent to the backend. Without one, split screen leaves
+            // out our own part.
+            val bitmap = if (CaptureRegionHolder.hasRegion(this)) {
+                cropToRegion(full)
+            } else {
+                cropOutOwnWindow(full, ownWindow)
+            }
 
             val file = saveBitmap(bitmap)
             val w = bitmap.width
@@ -291,9 +332,26 @@ class ScreenCaptureService : Service() {
             return CaptureResult.Success(file.absolutePath, w, h)
         } catch (t: Throwable) {
             return failure(t.message ?: "Unexpected capture error", Constants.ERROR_CAPTURE_FAILED, emit)
-        } finally {
-            image?.close()
         }
+    }
+
+    /**
+     * The newest frame, once it is at least as new as [notBeforeNanos]. Waits for
+     * one for up to [Constants.CAPTURE_FRESH_FRAME_WAIT_MS], then settles for the
+     * newest there is (a frame's clock is `System.nanoTime()`'s in practice, but
+     * Android does not promise it).
+     */
+    private fun acquireFrame(reader: ImageReader, notBeforeNanos: Long): Image? {
+        val giveUpAt = SystemClock.uptimeMillis() + Constants.CAPTURE_FRESH_FRAME_WAIT_MS
+        var newest = reader.acquireLatestImage()
+        while (notBeforeNanos > 0L && SystemClock.uptimeMillis() < giveUpAt) {
+            if (newest != null && newest.timestamp >= notBeforeNanos) break
+            SystemClock.sleep(8)
+            val next = reader.acquireLatestImage() ?: continue
+            newest?.close()
+            newest = next
+        }
+        return newest
     }
 
     /**
@@ -322,6 +380,43 @@ class ScreenCaptureService : Service() {
         val bottom = (region.bottom * source.height).toInt().coerceIn(top + 1, source.height)
         return runCatching {
             val cropped = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+            if (cropped !== source) source.recycle()
+            cropped
+        }.getOrDefault(source)
+    }
+
+    /**
+     * In split screen, keeps the other app's part of [source]. Our own part shows
+     * the last analysis: a second, older board, which costs the vision model time
+     * to tell apart. Returns [source] unchanged (never recycled) when [ownWindow]
+     * is not one side of the screen, or too little would be left for a board.
+     */
+    private fun cropOutOwnWindow(source: Bitmap, ownWindow: Rect?): Bitmap {
+        val own = ownWindow ?: return source
+        val screen = screenBounds()
+        // Turned since the capture began: the picture is letterboxed by now, and
+        // the window's place on the screen no longer matches a place in it.
+        if (screen.width() != source.width || screen.height() != source.height) return source
+        val w = source.width
+        val h = source.height
+        // A side may stop short of the edge by a system bar.
+        val spansWidth = own.left <= w / 10 && own.right >= w - w / 10
+        val spansHeight = own.top <= h / 10 && own.bottom >= h - h / 10
+        val rest = when {
+            spansWidth == spansHeight -> return source // Full screen, or a free window.
+            spansWidth && own.top <= h / 10 -> Rect(0, own.bottom, w, h)
+            spansWidth && own.bottom >= h - h / 10 -> Rect(0, 0, w, own.top)
+            spansHeight && own.left <= w / 10 -> Rect(own.right, 0, w, h)
+            spansHeight && own.right >= w - w / 10 -> Rect(0, 0, own.left, h)
+            else -> return source
+        }
+        if (rest.width() < w * Constants.CAPTURE_MIN_OTHER_PART ||
+            rest.height() < h * Constants.CAPTURE_MIN_OTHER_PART
+        ) {
+            return source
+        }
+        return runCatching {
+            val cropped = Bitmap.createBitmap(source, rest.left, rest.top, rest.width(), rest.height())
             if (cropped !== source) source.recycle()
             cropped
         }.getOrDefault(source)
@@ -577,13 +672,22 @@ class ScreenCaptureService : Service() {
             runCatching { context.stopService(Intent(context, ScreenCaptureService::class.java)) }
         }
 
-        /** Fire-and-forget single capture request via an intent action. */
-        fun captureOnce(context: Context) {
+        /**
+         * Fire-and-forget single capture request; see the instance method for
+         * the parameters. Without a live service it goes via an intent action.
+         */
+        fun captureOnce(
+            context: Context,
+            notBeforeNanos: Long = 0L,
+            ownWindow: Rect? = null,
+            onFrameTaken: () -> Unit = {},
+        ) {
             val live = instance
             if (live != null) {
-                live.captureOnce()
+                live.captureOnce(notBeforeNanos, ownWindow, onFrameTaken)
                 return
             }
+            // Nothing reports back from there; the widget's own timer restores it.
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 action = Constants.ACTION_CAPTURE_ONCE
             }

@@ -3,7 +3,9 @@ package com.codertapsu.xiangqi_solver
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -31,6 +33,16 @@ class MainActivity : FlutterActivity() {
     private var eventChannel: EventChannel? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onStart() {
+        super.onStart()
+        onScreen = this
+    }
+
+    override fun onStop() {
+        if (onScreen === this) onScreen = null
+        super.onStop()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -348,5 +360,24 @@ class MainActivity : FlutterActivity() {
         eventChannel?.setStreamHandler(null)
         SolverEventBus.detach()
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    companion object {
+        /** The activity while it is visible; cleared when it stops, so it cannot leak. */
+        private var onScreen: MainActivity? = null
+
+        /**
+         * Where our own window is on the screen while it shares it with another
+         * app (split screen, say), else null. Main thread only.
+         */
+        fun sharedScreenBounds(): Rect? {
+            val activity = onScreen?.takeIf { it.isInMultiWindowMode } ?: return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return Rect(activity.windowManager.currentWindowMetrics.bounds)
+            }
+            val view = activity.window.decorView
+            val at = IntArray(2).also(view::getLocationOnScreen)
+            return Rect(at[0], at[1], at[0] + view.width, at[1] + view.height)
+        }
     }
 }

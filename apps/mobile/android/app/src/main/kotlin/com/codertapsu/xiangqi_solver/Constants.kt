@@ -117,6 +117,20 @@ object Constants {
     const val CAPTURE_MAX_LONG_SIDE = 2048f
     const val CAPTURE_JPEG_QUALITY = 92
 
+    // --- Keeping our own widget out of a capture. ---
+    /**
+     * After a frame without the widget was drawn, wait this long before reading
+     * the screen: about 4 frames at 60 Hz for the system to compose it and hand
+     * it to the capture.
+     */
+    const val CAPTURE_SETTLE_MS = 64L
+    /** How long to wait for a frame newer than that; then the newest one is used. */
+    const val CAPTURE_FRESH_FRAME_WAIT_MS = 300L
+    /** In split screen, crop our own part out only when at least this much is left. */
+    const val CAPTURE_MIN_OTHER_PART = 0.25f
+    /** The widget comes back by itself after this, whatever the capture does. */
+    const val CAPTURE_HIDE_MAX_MS = 1_500L
+
     /** Reason text reused for FLAG_SECURE / black-frame failures. */
     const val REASON_FLAG_SECURE =
         "Target app may block screenshots (FLAG_SECURE)"
