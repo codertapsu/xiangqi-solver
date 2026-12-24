@@ -341,9 +341,10 @@ what they mean, the read watcher (`scripts/ops/watch-local-claude.py`), read sum
   `bridge_not_started`, its failed-auth block's `rate_limited`, …) and come before any
   turn, so the conversation goes on, as it does after a complete answer that is not a
   board and a request that never reached Mother Claude.
-- **Forgetting** is `DELETE /v1/conversations/{id}`, in the background: Mother Claude's
-  record goes (the HTTP API page no longer lists it) and its process closes, while its
-  Claude Code transcript stays on Mother Claude's computer. One still ending a turn
+- **Forgetting** is `DELETE /v1/conversations/{id}`, in the background. The conversation's
+  process closes, its record goes, and since the server's version of 2026-12-24 its
+  transcript and every copy of the user's screenshots in it are deleted for good, within
+  seconds. (Older versions keep the transcript on Mother Claude's computer.) One still ending a turn
   (`409`), a `5xx` and a server that can't be reached are tried again for a minute. After
   that it is logged, and the conversation closes when it is idle. Through a tunnel it needs
   `LOCAL_CLAUDE_TOKEN`, whatever the server's Access says.

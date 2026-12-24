@@ -142,8 +142,8 @@ export const envSchema = z.object({
   // How many reads a device's conversation takes before a fresh one takes over,
   // so a busy day doesn't slow down (or cost more) as it grows. The fresh one is
   // prepared in the background with the device's last board, so no read waits for
-  // it; the full one is then forgotten (DELETE /v1/conversations/{id}; its
-  // transcript stays on Mother Claude's computer). 0 = no limit.
+  // it; the full one is then forgotten (DELETE /v1/conversations/{id}),
+  // which newer servers do for good, with its screenshots. 0 = no limit.
   LOCAL_CLAUDE_READS_PER_CONVERSATION: intFromEnv(20, 0, 10_000),
   // After this many minutes without a read, a device's next one starts a fresh
   // conversation: resuming an old one is slower, and past an hour much slower and

@@ -712,12 +712,22 @@ standard price, and on a Claude plan all of it is paid from the account's usage 
     before compacting it, and ours stay under 50k tokens.
   - **The check:** after an update, send a test read through the backend.
   - **What to look for:** `usage.speed` in its `request completed` line, and the
-    `model` of its answer in the conversation's transcript. A model change also means
+    `model` of its answer in the conversation's transcript (look before you DELETE the
+    test conversation: that removes the transcript). A model change also means
     re-testing accuracy (the test above used Opus 5.5).
 
 ---
 
 ## 10. Faster reads: short conversations (2026-12-23)
+
+**Since 2026-12-24 09:50 UTC, forgetting a conversation is final** (`mother-claude-server:9aa8549`):
+the DELETE also removes its transcript and every copy of the screenshots in it, within
+seconds. The backend does this for each conversation it is done with (full, unused for 30
+minutes when the device comes back, or a one-off), and tries again for a minute if it fails.
+A device's last conversation of the day has nothing to follow it, so it stays until Claude
+Code removes it after 30 days. `request completed` lines log the thinking tokens
+(`usage.thinking`), the number of `warnings` and `boardDetected: false`, so reports don't
+need the transcripts.
 
 **Why keep a conversation at all.** Every board is read on its own. But when the read
 before it was the same game a move or two earlier, Claude thinks for a fraction as long,
