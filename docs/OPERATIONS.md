@@ -747,16 +747,18 @@ test copies were deleted afterwards):
 **What production does since 2026-12-23 03:24 UTC:**
 
 - **The prompt says how much to think:** most screenshots are clear app boards, to be
-  written down at once, with an example answer. A follow-up is now usually just the board:
-  about 121 tokens, against 200–240 before.
+  written down at once, with an example answer. On six real games replayed in order, it
+  halved the thinking of follow-up reads: 78 tokens on average, against 158 when they were
+  played.
 - **The next conversation is ready before it is needed.** Once a device's conversation holds
   20 reads, the backend reads its last board again in a new conversation, in the background.
   The device's next read goes on there, so nobody waits for a conversation's slower first
   read. Until it is ready, reads go on in the full one.
 - **After 30 minutes without a read, a device starts fresh** (§3.2).
 - **Measured in production** at fast speed on our own drawn game: 2.0 s for a first read on
-  the ready process (2.4 s when Claude Code had to start), then 1.0–1.15 s a read. Real
-  users' follow-ups took about 1.4 s before.
+  the ready process (2.4 s when Claude Code had to start), then 1.0–1.15 s a read. That is
+  the best case, a clean board and a quick API. The first real user after the change played
+  in split screen, and their follow-ups took 1.3–2.4 s, median 1.7 s (next section).
 
 **Costs.** A warm-up is one more read in 20 (about $0.04, +5%). Starting fresh after a long
 pause saves up to $0.60 a time.
@@ -766,3 +768,33 @@ pause saves up to $0.60 a time.
 leaves one conversation per device and day. The prompt is `LOCAL_CLAUDE_SYSTEM_PROMPT` in
 `local-claude.provider.ts`: a change starts a new ready process with the next read. The build
 before all this is `/opt/xiangqi-solver/backups/2026-12-23-before-short-conversations/`.
+
+### 10.1 Our own app in the picture (2026-12-24)
+
+Follow-up reads that still took long mostly had something in the picture to work out, and
+often it was our own app:
+
+- **The floating button and result panel covered pieces.** App versions up to 1.1.1 capture
+  the screen before Android has redrawn it without them. 1.1.2 waits for a frame without
+  them.
+- **Split screen showed a second board:** our analysis page with the previous position.
+  1.1.2 crops our own half out. Replaying one user's game with that half cut away took the
+  median thinking from 158 tokens to 0, and the answers from 280 tokens to 121.
+- **Needless warnings.** Many answers described last-move markers, highlights or a notice
+  that hid nothing. Since 2026-12-24 00:12 UTC the system prompt keeps warnings for pieces
+  that may be misread.
+
+Eight real games replayed in order (follow-up reads, standard speed):
+
+| System prompt | Reads with warnings | Thinking, mean | Answer, median | Boards exact |
+| --- | --- | --- | --- | --- |
+| Before the note | 44% | 91 tokens | 196 tokens | 55 of 55 |
+| With it | 5% | 75 | 158 | 55 of 55 |
+
+A reminder in each message as well did not help further. The build before the note is
+`/opt/xiangqi-solver/backups/2026-12-24-before-warnings-note/`.
+
+**How to test a prompt:** replay whole games in order. A follow-up read depends on the reads
+before it, and testing only a conversation's second read was too optimistic on 2026-12-23.
+Replays matched production: 130 thinking tokens on average, against 141 when the same games
+were played.
