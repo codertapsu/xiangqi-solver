@@ -51,10 +51,11 @@ const REMEMBERED_FOLDERS = 1_000;
 const PREPARE_TIMEOUT_MS = 120_000;
 /** Conversations being prepared at once, across all devices. */
 const MAX_PREPARING = 2;
-/** One try at forgetting a conversation may take this long. */
-const FORGET_TIMEOUT_MS = 5_000;
-/** Forgetting one that is still ending a turn (409) is tried again this often, for this long. */
+/** One try at forgetting a conversation: Mother Claude waits up to 35 s for a turn to end. */
+const FORGET_TIMEOUT_MS = 40_000;
+/** Forgetting that did not work yet (busy, a 5xx, no connection) is tried again this often. */
 const FORGET_RETRY_MS = 3_000;
+/** For this long. */
 const FORGET_FOR_MS = 60_000;
 
 /** Names the conversation to go on in; every answer names the one it went on in. */
@@ -205,6 +206,10 @@ function usageOf(message: ClaudeMessage): Record<string, number | string> | unde
     ['output_tokens', 'output'],
   ] as const) {
     if (typeof usage[key] === 'number') out[name] = usage[key];
+  }
+  const details = usage.output_tokens_details;
+  if (isRecord(details) && typeof details.thinking_tokens === 'number') {
+    out.thinking = details.thinking_tokens; // Part of `output`.
   }
   if (typeof usage.speed === 'string') out.speed = usage.speed.slice(0, 20);
   return Object.keys(out).length > 0 ? out : undefined;
@@ -652,10 +657,12 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
 
   /**
    * `DELETE /v1/conversations/{id}`, in the background: Mother Claude forgets
-   * the conversation and closes its process (its transcript stays). One still
-   * ending a turn (409) is tried again for a while; its own 404 means it is
-   * gone already. Never throws, and no read waits for it: left alone, the
-   * conversation closes once it is idle.
+   * the conversation, closes its process and (newer versions) deletes its
+   * transcript with the user's screenshots, so it is worth a few tries: while it
+   * is still ending a turn (409), after a 5xx (nothing was deleted), and while
+   * the server can't be reached. Its own 404 means it is gone already. Never
+   * throws, and no read waits for it: left alone, the conversation closes once
+   * it is idle.
    */
   private async forget(
     clientId: string,
@@ -664,25 +671,25 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     why: string,
   ): Promise<void> {
     const giveUpAt = Date.now() + FORGET_FOR_MS;
-    let outcome = await this.tryForget(clientId, conversationId, settings);
-    while (outcome === 'busy' && Date.now() + FORGET_RETRY_MS < giveUpAt) {
+    let failure = await this.tryForget(clientId, conversationId, settings);
+    while (failure?.again && Date.now() + FORGET_RETRY_MS < giveUpAt) {
       await delay(FORGET_RETRY_MS);
-      outcome = await this.tryForget(clientId, conversationId, settings);
+      failure = await this.tryForget(clientId, conversationId, settings);
     }
-    if (outcome !== 'forgotten') {
+    if (failure) {
       this.logger.warn(
         `Local Claude could not forget conversation ${conversationId}, which ${why} ` +
-          `(${outcome === 'busy' ? 'still busy' : outcome}); it closes once idle.`,
+          `(${failure.reason}); it closes once idle.`,
       );
     }
   }
 
-  /** One try at {@link forget}: `forgotten`, `busy` (409), or why it failed. */
+  /** One try at {@link forget}: nothing once it is gone, else why not, and whether to try again. */
   private async tryForget(
     clientId: string,
     conversationId: string,
     settings: ReadSettings,
-  ): Promise<string> {
+  ): Promise<{ reason: string; again: boolean } | undefined> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), FORGET_TIMEOUT_MS);
     timeout.unref?.();
@@ -697,12 +704,14 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
       );
       const error = errorOf(parseJson(await response.text()));
       if (response.ok || (response.status === 404 && error.type === 'not_found_error')) {
-        return 'forgotten';
+        return undefined;
       }
-      if (response.status === 409) return 'busy';
-      return `HTTP ${response.status}, ${error.code ?? error.type ?? 'unknown_error'}`;
+      return {
+        reason: `HTTP ${response.status}, ${error.code ?? error.type ?? 'unknown_error'}`,
+        again: response.status === 409 || response.status >= 500,
+      };
     } catch (err) {
-      return JSON.stringify(describeFetchError(err));
+      return { reason: JSON.stringify(describeFetchError(err)), again: true };
     } finally {
       clearTimeout(timeout);
     }
@@ -992,6 +1001,9 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
         elapsedMs: Date.now() - startedAt,
         ...(exchange.serverTiming ? { serverTiming: exchange.serverTiming } : {}),
         ...(usage ? { usage } : {}),
+        // Counts only: a warning can describe what else was on the user's screen.
+        warnings: result.warnings.length,
+        ...(result.boardDetected ? {} : { boardDetected: false }),
       })}`,
     );
     // A conversation now exists, so a folder no read uses can tell whether

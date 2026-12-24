@@ -375,6 +375,7 @@ describe('LocalClaudeVisionProvider', () => {
             cache_creation_input_tokens: 4601,
             cache_read_input_tokens: 0,
             output_tokens: 684,
+            output_tokens_details: { thinking_tokens: 560 },
             speed: 'standard',
           },
         }),
@@ -399,6 +400,7 @@ describe('LocalClaudeVisionProvider', () => {
         cacheWrite: 4601,
         cacheRead: 0,
         output: 684,
+        thinking: 560,
         speed: 'standard',
       });
       expect(completed()[1]).not.toHaveProperty('usage');
@@ -1067,6 +1069,41 @@ describe('LocalClaudeVisionProvider', () => {
         expect(loggerWarnSpy).not.toHaveBeenCalledWith(expect.stringContaining('could not forget'));
       });
 
+      it.each([
+        ['a 500: nothing was deleted', apiError(500, 'api_error', 'Could not be written down.')],
+        [
+          'an unreachable server (it is being updated, say)',
+          Object.assign(new Error('fetch failed'), {
+            cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+          }),
+        ],
+      ])('tries again after %s', async (_case, first) => {
+        jest.useFakeTimers({ now: new Date(NOW) }); // Timers too: the retries wait.
+        const calls = scriptFetch([message({ conversationId: CONV_A }), first, deleted(CONV_A)]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState({ ...input, deviceId: undefined }); // A one-off.
+        await jest.advanceTimersByTimeAsync(3_000);
+
+        expect(forgotten(calls)).toEqual([CONV_A, CONV_A]);
+        expect(loggerWarnSpy).not.toHaveBeenCalledWith(expect.stringContaining('could not forget'));
+      });
+
+      it('stops after a minute, with a warning', async () => {
+        jest.useFakeTimers({ now: new Date(NOW) });
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          apiError(500, 'api_error', 'Could not be written down.'),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState({ ...input, deviceId: undefined });
+        await jest.advanceTimersByTimeAsync(10 * 60_000);
+
+        expect(forgotten(calls)).toHaveLength(20);
+        expect(loggerWarnSpy).toHaveBeenCalledWith(expect.stringContaining('HTTP 500, api_error'));
+      });
+
       it('gives up with a warning, never naming the device', async () => {
         const calls = scriptFetch([
           message({ conversationId: CONV_A }),
@@ -1112,6 +1149,26 @@ describe('LocalClaudeVisionProvider', () => {
       const result = await provider.extractBoardState(input);
 
       expect(result.boardDetected).toBe(true);
+    });
+
+    it('logs how many warnings an answer has, never what they say', async () => {
+      const warning = 'A chat notification covers the top row.';
+      scriptFetch([
+        message({ text: VALID_BOARD.replace('"warnings":[]', `"warnings":["${warning}"]`) }),
+        message({ text: '{"boardDetected":false,"grid":[],"warnings":["A home screen."]}' }),
+      ]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState(input);
+      await provider.extractBoardState(input);
+
+      const completed = loggerLogSpy.mock.calls
+        .map(([text]) => String(text))
+        .filter((text) => text.startsWith('Local Claude request completed'));
+      expect(completed[0]).toContain('"warnings":1');
+      expect(completed[0]).not.toContain('boardDetected');
+      expect(completed[1]).toContain('"boardDetected":false');
+      expect(completed.join()).not.toContain('notification');
     });
 
     it('logs the conversation the answer names', async () => {

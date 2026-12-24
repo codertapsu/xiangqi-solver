@@ -344,8 +344,8 @@ what they mean, the read watcher (`scripts/ops/watch-local-claude.py`), read sum
 - **Forgetting** is `DELETE /v1/conversations/{id}`, in the background: Mother Claude's
   record goes (the HTTP API page no longer lists it) and its process closes, while its
   Claude Code transcript stays on Mother Claude's computer. One still ending a turn
-  (`409`) is tried again for a minute. A delete that fails only leaves the conversation
-  to close when it is idle, and is logged. Through a tunnel it needs
+  (`409`), a `5xx` and a server that can't be reached are tried again for a minute. After
+  that it is logged, and the conversation closes when it is idle. Through a tunnel it needs
   `LOCAL_CLAUDE_TOKEN`, whatever the server's Access says.
 - The fixed prompt is the system prompt and stays byte-identical, since a ready process
   only serves the settings it started with. It tells Claude how much to think: most
