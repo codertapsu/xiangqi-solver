@@ -286,6 +286,7 @@ describe('LocalClaudeVisionProvider', () => {
       expect(body.system).toBe(LOCAL_CLAUDE_SYSTEM_PROMPT);
       expect(body.system.startsWith(BOARD_EXTRACTION_PROMPT)).toBe(true);
       expect(body.system).toContain('HOW MUCH TO THINK');
+      expect(body.system).toContain('WHAT TO LEAVE OUT');
       expect(body.system).toContain('Read ONLY the image in the latest user message');
       expect(body).not.toHaveProperty('output_config');
       expect(body).not.toHaveProperty('speed');

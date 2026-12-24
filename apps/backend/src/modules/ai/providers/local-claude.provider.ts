@@ -76,6 +76,17 @@ EXAMPLE — the complete answer to a clear middlegame screenshot (Red at the bot
 {"boardDetected":true,"grid":["r.eakae.r",".........",".ch...h..","p.p.p.p.p",".........","..P......","P...P.P.P","..H.C.H..",".........","R.EAKAE.R"],"redHomeAtTop":false,"sideToMove":"unknown","confidence":0.97,"warnings":[]}`;
 
 /**
+ * What not to spend words on. Many answers explained things that hid no piece
+ * (last-move markers, highlights, our own app in the picture), which costs
+ * thinking, and the app shows those warnings to the user. Replaying eight real
+ * games (2026-12-24, 56 follow-up reads): warnings on 5% of the reads instead of
+ * 44%, answers of 158 tokens instead of 196, every board as exact as before.
+ */
+const WHAT_TO_LEAVE_OUT = `WHAT TO LEAVE OUT
+- "warnings" is only for doubt: a piece or an intersection you may have misread. Name it and say why, in one short line. Everything you could read is no warning: last-move markers, highlights, selection arrows, a popup or button that hides nothing, cropped edges, whose turn it is. Then "warnings" is [].
+- The picture may show two boards: the game being played, and this app's own analysis page with an earlier position (a cream page titled "Phân tích" or "Analysis", a gold arrow on the board). Read the game being played, and say nothing about the other one.`;
+
+/**
  * The system prompt of every read. It must stay byte-identical from request to
  * request: a ready Claude Code process only serves requests with the settings
  * it started with (the system prompt, effort, speed and `max_tokens` among
@@ -84,6 +95,8 @@ EXAMPLE — the complete answer to a clear middlegame screenshot (Red at the bot
 export const LOCAL_CLAUDE_SYSTEM_PROMPT = `${BOARD_EXTRACTION_PROMPT}
 
 ${HOW_MUCH_TO_THINK}
+
+${WHAT_TO_LEAVE_OUT}
 
 THIS CONVERSATION
 - It can hold many board reads. Each user message carries ONE new screenshot.
