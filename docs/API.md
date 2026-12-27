@@ -124,7 +124,7 @@ reads to bypass wrapping.
   } | null,
   candidates: Array<bestMove>,   // ranked moves (same shape as bestMove) when engineMultiPv > 1, index 0 = best; [] otherwise
   explanation: string,           // in `language`
-  warnings: string[],            // for the user; without a bestMove, the first one says why, in `language`
+  warnings: string[],            // for the user, in `language`; without a bestMove, the first one says why
   engine: { provider: string, ok: boolean },
   vision: { provider: string, ok: boolean }
 }
@@ -278,7 +278,7 @@ Recognize a board from a screenshot, normalize it, then run the engine.
 | `engineThreads`   | int 1..8    | no       | Pikafish `Threads`.                                                |
 | `engineHashMb`    | int 1..1024 | no       | Pikafish `Hash` (MB).                                              |
 | `engineMultiPv`   | int 1..10   | no       | Top-N moves (`MultiPV`); >1 fills `candidates[]`.                  |
-| `language`        | string enum | no       | `en` \| `vi` \| `zh`; notation language. Default `vi`.            |
+| `language`        | string enum | no       | `en` \| `vi` \| `zh`; the language of the move notation, the `warnings` and the messages. Default `vi`. |
 
 **Response payload:** `AnalysisResult` (same shape as `/board`), with
 `vision.provider` reflecting the chosen vision provider and
@@ -425,7 +425,7 @@ running the engine**. Intended for clients that compute the move themselves
 | `screenshot` | image file  | yes      | `image/png`, `image/jpeg`, or `image/webp`; max `MAX_UPLOAD_BYTES` (default **8 MB**). |
 | `provider`   | string enum | no       | `gemini` \| `openai` \| `mock`; omit to use the server's `AI_PROVIDER`. |
 | `sideToMove` | string enum | no       | `red` \| `black` \| `unknown` (authoritative when set).         |
-| `language`   | string enum | no       | `en` \| `vi` \| `zh`; language of a `NO_BOARD_DETECTED` message. Default `vi`. |
+| `language`   | string enum | no       | `en` \| `vi` \| `zh`; language of the `warnings` and of a `NO_BOARD_DETECTED` message. Default `vi`. |
 
 **Response payload (`ExtractionResult` — no `bestMove`/`engine`/`explanation`):**
 

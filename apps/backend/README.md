@@ -354,7 +354,9 @@ what they mean, the read watcher (`scripts/ops/watch-local-claude.py`), read sum
   only serves the settings it started with. It tells Claude how much to think: most
   screenshots are clear app boards, to be written down at once. Each read's message
   carries the image, an instruction to read only that image (earlier boards are
-  history), and the side hint.
+  history), and what varies per read (`prompts/per-read.prompt.ts`, shared by every
+  provider): the side hint, and the language of the `warnings`, which the app shows as
+  they are. English needs no line.
 
 **Never retried.** A read is a turn, and a turn is never sent twice: a
 connection failure can leave one running even when the backend never saw its

@@ -182,7 +182,9 @@ removes a lot of what older guides assumed.
   (the admin screen's number, else `HINTS_FREE_ON_INSTALL`, default 10) and records the device so uninstall+reinstall
   doesn't re-grant. A manual **"Hint Grants"** allowlist (`grants.json` in
   `HINTS_DATA_DIR`) lets you comp a specific device — users can copy their Device ID
-  from **Settings → Privacy → Device ID** and send it to support.
+  from **Settings → Privacy → Device ID** and send it to support. That tile shows only
+  while the admin screen's `ui.deviceId` is on (it is off in production: switch it on for
+  as long as a user needs it; the app reads it at its next start).
 - **Server-side cost guard:** the only abuse protection is the per-IP throttle
   (`RATE_LIMIT_*`) + a per-device daily cap (`RATE_LIMIT_DEVICE_*`, keyed by
   `x-device-id`) and a per-source-IP cap (`RATE_LIMIT_IP_LIMIT`) that a rotating
@@ -294,8 +296,9 @@ FEATURE_REWARDED_ADS=false
 FEATURE_APP_OPEN_ADS=false
 FEATURE_USE_REAL_ADS=true          # ← MUST be true in prod to serve real ad units
 FEATURE_UI_LICENSES=true           # ← see GPLv3 note in §8
-FEATURE_UI_DEVICE_ID=true          # ← REQUIRED for the §4 Hint-Grants support flow: users read their
-                                   # Device ID off this tile. Default false = the tile doesn't exist.
+FEATURE_UI_DEVICE_ID=true          # ← for the §4 Hint-Grants support flow: users read their Device ID
+                                   # off this tile. The admin screen's `ui.deviceId` wins over it
+                                   # (off in production, a decision). Default false = no tile.
 # the other FEATURE_UI_* flags (BACKEND, PROVIDERS, ENGINE_TUNING, VISION_MODEL) stay false in prod
 ONDEVICE_ENABLED=true
 ONDEVICE_NET_URL=http://103.157.205.175:3000/api/engine/net   # ← SELF-HOSTED, not GitHub (which 504'd)

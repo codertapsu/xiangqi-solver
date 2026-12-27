@@ -727,8 +727,8 @@ and tries again for a minute if it fails. **Since 2026-12-27 09:18 UTC it also d
 device's conversation 30 minutes after its last read, and all that are left when it
 restarts** (one try each, sent before the process ends). Only a crash can leave one behind;
 Claude Code removes it after 30 days. `request completed` lines log the thinking tokens
-(`usage.thinking`), the number of `warnings` and `boardDetected: false`, so reports don't
-need the transcripts. The empty folder per device and day stays, which is how reports count
+(`usage.thinking`), the number of `warnings`, `boardDetected: false` and `misplaced` (§10.2),
+so reports don't need the transcripts. The empty folder per device and day stays, which is how reports count
 the devices.
 
 **Why keep a conversation at all.** Every board is read on its own. But when the read
@@ -812,6 +812,44 @@ A reminder in each message as well did not help further. The build before the no
 before it, and testing only a conversation's second read was too optimistic on 2026-12-23.
 Replays matched production: 130 thinking tokens on average, against 141 when the same games
 were played.
+
+### 10.2 Notes in the user's language, and a way to correct a row (2026-12-28)
+
+The notes about unclear pieces (`warnings`) were in English for everyone. Each read's message
+now says who reads them: Vietnamese by default, with the app's piece names, or the request's
+`language`. The system prompt stays the same for every language, so the ready process fits.
+
+No real screenshots are left to test with (§10), so the test used 112 drawn boards whose
+position is known exactly: six app styles, positions from engine games, some with a popup, a
+finger, glare or blur over a piece. Standard speed, effort `medium`:
+
+| | English | Vietnamese + `=` (live) |
+| --- | --- | --- |
+| Fresh read of a clear board: thinking, time | 370 tokens, 5.5 s | 367, 5.7 s |
+| ... right | 38 of 42 | 119 of 121 |
+| Follow-up on a clear board | 2.3 s, 30 of 30 | 2.3 s, 30 of 30 |
+| Fresh read of an unclear board: time, with notes | 6.9 s, 97% | 7.7 s, 95% |
+| ... right outside the covered part | 44 of 48 | 46 of 48 |
+| Answers that can't be read | 0 of 132 | 1 of 212 |
+
+- **Vietnamese costs next to nothing:** the same thinking, the same time on clear boards, no
+  notes there, and under a second more when there is a note to write (about 0.3 s at fast
+  speed). The wording without the piece names mixed in Chinese characters.
+- **About 1 fresh read in 20 of these boards has a piece one column off,** in any language,
+  and the follow-up reads repeat it. Drawn boards may be harder than real apps (on real ones,
+  two readings agreed 95 times out of 95), so this says little about users. To see how often it
+  happens to them, `request completed` logs `misplaced`: how many advisors or elephants stand
+  where they never can. Telling Claude where those can stand did not help (36 of 40 exact,
+  against 39 of 40 without). Worth trying next: the 11 fresh reads answered with no thinking
+  at all were wrong 4 times, the 438 others 19 times.
+- **Answers that can't be read.** 7 of some 2,500 reads up to 27 December went to the cloud
+  reader for this. In 6 of them Claude had noticed a slip in a row it had just written and had
+  no way to fix it: it wrote code (`"....p..".replace?"":""`), a second object, or an apology.
+  Now the right row follows with `=` in front, and `parseVisionResponse` puts it in place. A
+  row that is too short or left out (the one unreadable answer in the table) still goes to the
+  cloud reader. A note with an unescaped quotation mark no longer costs the board either.
+
+The build before this is `/opt/xiangqi-solver/backups/2026-12-28-before-vietnamese-notes/`.
 
 ---
 
