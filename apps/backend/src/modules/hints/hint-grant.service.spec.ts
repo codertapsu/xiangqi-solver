@@ -2,6 +2,8 @@ import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ConfigService } from '@nestjs/config';
+import { ConfigOverrideStore } from '../admin/config-override.store';
+import { Features } from '../admin/features.schema';
 import { HintGrantStore } from './hint-grant.store';
 import { HintGrantService } from './hint-grant.service';
 
@@ -19,7 +21,8 @@ async function makeService(dir: string, freeOnInstall = 10) {
   const config = fakeConfig(dir, freeOnInstall);
   const store = new HintGrantStore(config);
   await store.onModuleInit();
-  return { store, service: new HintGrantService(store, config) };
+  const overrides = new ConfigOverrideStore(config);
+  return { store, overrides, service: new HintGrantService(store, config, overrides) };
 }
 
 describe('HintGrantService', () => {
@@ -86,6 +89,31 @@ describe('HintGrantService', () => {
   it('honors the configured free-on-install count', async () => {
     const { service } = await makeService(dir, 25);
     expect((await service.claim('device-NEW1234')).hints).toBe(25);
+  });
+
+  it("gives new installs the admin screen's number at once, and the env's after a reset", async () => {
+    const { service, overrides } = await makeService(dir, 10);
+    const features: Features = {
+      ads: { banner: true, appOpen: false, rewarded: false, useReal: true },
+      hints: { freeOnInstall: 5, ownKeyDivisor: 3 },
+      onDevice: { enabled: true, visionModel: 'gpt-5.4', netUrl: '', netBytes: 0 },
+      history: { storedScreenshotsMax: 20 },
+      ui: {
+        backend: false,
+        providers: false,
+        engineTuning: false,
+        visionModel: false,
+        licenses: true,
+        deviceId: true,
+      },
+      appIcon: { variant: 'auto' },
+    };
+
+    expect((await service.claim('device-ENV00001')).hints).toBe(10);
+    await overrides.set(features);
+    expect((await service.claim('device-ADMIN001')).hints).toBe(5);
+    await overrides.clear();
+    expect((await service.claim('device-ENV00002')).hints).toBe(10);
   });
 
   it('fails closed when the install can not be persisted (rolls back in memory)', async () => {

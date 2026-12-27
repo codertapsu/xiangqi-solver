@@ -338,6 +338,28 @@ describe('AnalysisService', () => {
     it('throws only when no board pieces are detected at all', async () => {
       await expect(run(serviceWithExtraction([]))).rejects.toBeInstanceOf(BadRequestException);
     });
+
+    // The app shows this message as it is, in the floating panel.
+    it.each([
+      ['vi', 'Hãy mở ván cờ của bạn trước'],
+      ['en', 'Open your Xiangqi game first'],
+      [undefined, 'Hãy mở ván cờ của bạn trước'],
+    ] as const)(
+      'says what to do about a picture without a board (language %s)',
+      async (language, text) => {
+        const image = { imageBuffer: Buffer.from('x'), mimeType: 'image/png', language };
+        for (const failing of [
+          serviceWithExtraction([]).analyzeScreenshot(image),
+          serviceWithExtraction([]).extractBoard(image),
+        ]) {
+          const err = await failing.catch((e: unknown) => e);
+          expect(err).toBeInstanceOf(BadRequestException);
+          const body = (err as BadRequestException).getResponse() as Record<string, unknown>;
+          expect(body.code).toBe('NO_BOARD_DETECTED');
+          expect(body.message).toContain(text);
+        }
+      },
+    );
   });
 
   // The player picks their own side (red or black) in the app; that selection

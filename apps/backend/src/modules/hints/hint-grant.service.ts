@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AppConfig } from '../../config/configuration';
+import { ConfigOverrideStore } from '../admin/config-override.store';
+import { Features } from '../admin/features.schema';
 import { HintGrantStore, PendingGrant } from './hint-grant.store';
 
 /** Why a device received the balance it did (useful for support/logging). */
@@ -21,13 +23,16 @@ export interface ClaimResult {
  *   1. `grant`         — device is in the manual Hint Grants allowlist → its
  *                        configured amount, on EVERY (re)install while listed.
  *   2. `returning`     — device already in the install ledger → 0 (no re-grant).
- *   3. `first_install` — brand-new device → the configured free-on-install count.
+ *   3. `first_install` — brand-new device → the free-on-install count: the one set
+ *                        in the admin screen, else the env's. The same number
+ *                        GET /api/config shows.
  */
 @Injectable()
 export class HintGrantService {
   constructor(
     private readonly store: HintGrantStore,
     private readonly config: ConfigService,
+    private readonly overrides: ConfigOverrideStore,
   ) {}
 
   async claim(deviceId: string): Promise<ClaimResult> {
@@ -45,7 +50,7 @@ export class HintGrantService {
       return { hints: 0, source: 'returning' };
     }
     await this.store.markSeen(deviceId);
-    return { hints: this.freeOnInstall, source: 'first_install' };
+    return { hints: await this.freeOnInstall(), source: 'first_install' };
   }
 
   /**
@@ -66,7 +71,8 @@ export class HintGrantService {
     return { acknowledged: await this.store.markGrantDelivered(deviceId, setAt) };
   }
 
-  private get freeOnInstall(): number {
-    return this.config.get<AppConfig['features']>('app.features')?.hints.freeOnInstall ?? 10;
+  private async freeOnInstall(): Promise<number> {
+    const env = this.config.get<AppConfig['features']>('app.features')! as Features;
+    return (await this.overrides.effective(env)).hints.freeOnInstall;
   }
 }

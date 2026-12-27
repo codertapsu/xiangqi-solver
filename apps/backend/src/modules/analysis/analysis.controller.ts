@@ -231,6 +231,7 @@ export class AnalysisController {
       localBudgetMs: SYNC_LOCAL_VISION_BUDGET_MS,
       provider: dto.provider,
       sideToMove: dto.sideToMove,
+      language: dto.language,
     });
   }
 

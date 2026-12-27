@@ -896,6 +896,104 @@ describe('LocalClaudeVisionProvider', () => {
       });
     });
 
+    describe('once no read can go on in it', () => {
+      const MINUTE = 60_000;
+      beforeEach(() => {
+        jest.useFakeTimers({ now: new Date(NOW) }); // Timers too: it waits for its time.
+      });
+
+      it("deletes it, and the user's screenshots with it, without another read", async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          message({ conversationId: CONV_A }),
+          deleted(CONV_A),
+          message({ conversationId: CONV_B }),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input);
+        await jest.advanceTimersByTimeAsync(20 * MINUTE);
+        await provider.extractBoardState(input); // The time starts again.
+        await jest.advanceTimersByTimeAsync(29 * MINUTE);
+        expect(forgotten(calls)).toEqual([]);
+
+        await jest.advanceTimersByTimeAsync(MINUTE);
+        expect(forgotten(calls)).toEqual([CONV_A]);
+        await provider.extractBoardState(input);
+        expect(named(calls)).toEqual([undefined, CONV_A, undefined]);
+      });
+
+      it('deletes the one prepared to follow it too', async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          message({ conversationId: CONV_B }), // The warm-up.
+          deleted(CONV_A),
+        ]);
+        const provider = new LocalClaudeVisionProvider(
+          configWith({ localClaudeReadsPerConversation: 1 }),
+          errorLog,
+        );
+
+        await provider.extractBoardState(input);
+        await jest.advanceTimersByTimeAsync(31 * MINUTE);
+
+        expect(forgotten(calls)).toEqual([CONV_A, CONV_B]);
+      });
+
+      it('keeps the time going after a refusal that left it as it was', async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          apiError(503, 'api_error', 'The HTTP API has not been started.', 'bridge_not_started'),
+          deleted(CONV_A),
+        ]);
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+        await provider.extractBoardState(input);
+        await provider.extractBoardState(input).catch(() => undefined);
+        await jest.advanceTimersByTimeAsync(31 * MINUTE);
+
+        expect(forgotten(calls)).toEqual([CONV_A]);
+      });
+
+      it('deletes every one left when the backend stops, once', async () => {
+        const calls = scriptFetch([
+          message({ conversationId: CONV_A }),
+          message({ conversationId: CONV_B }),
+          deleted(CONV_A),
+        ]);
+        const provider = new LocalClaudeVisionProvider(
+          configWith({ localClaudeFreshAfterIdleMinutes: 0 }), // Whatever the idle time.
+          errorLog,
+        );
+
+        await provider.extractBoardState(input);
+        await provider.extractBoardState({ ...input, deviceId: OTHER_DEVICE });
+        await provider.onModuleDestroy();
+        await jest.advanceTimersByTimeAsync(60 * MINUTE);
+
+        expect(forgotten(calls)).toEqual([CONV_A, CONV_B]);
+      });
+
+      it('does not hold up the shutdown when the server does not answer', async () => {
+        const calls: Call[] = [];
+        global.fetch = jest.fn().mockImplementation((url: string, options: RequestInit) => {
+          calls.push({ url, options });
+          return options.method === 'DELETE'
+            ? new Promise(() => undefined)
+            : Promise.resolve(message({ conversationId: CONV_A }));
+        }) as unknown as typeof fetch;
+        const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+        await provider.extractBoardState(input);
+
+        let stopped = false;
+        void provider.onModuleDestroy().then(() => (stopped = true));
+        await jest.advanceTimersByTimeAsync(1_000);
+
+        expect(stopped).toBe(true);
+        expect(forgotten(calls)).toEqual([CONV_A]);
+      });
+    });
+
     describe('after a read that ended without an answer', () => {
       const timedOut = (): Error =>
         Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });

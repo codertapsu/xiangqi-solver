@@ -26,6 +26,10 @@ async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: false });
 
+  // SIGINT/SIGTERM (a PM2 restart) runs onModuleDestroy: the engine stops, and the
+  // conversations holding users' screenshots are deleted.
+  app.enableShutdownHooks();
+
   const config = app.get(ConfigService);
   const appConfig = config.get<AppConfig>('app');
   const port = appConfig?.port ?? 3000;

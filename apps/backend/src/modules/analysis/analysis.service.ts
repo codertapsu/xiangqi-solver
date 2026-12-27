@@ -72,7 +72,20 @@ export interface ExtractScreenshotParams {
   localBudgetMs?: number;
   provider?: AiProviderName;
   sideToMove?: SideToMove;
+  /** The language of what the app shows (move notation, messages); Vietnamese when omitted. */
+  language?: NotationLanguage;
 }
+
+/**
+ * What the app shows, as it is, when a picture has no board in it. Many new users
+ * tap the floating button before they open a game (4 of the first 8 seen in
+ * December 2026), so it says what to do. Short: it goes in the floating panel.
+ */
+const NO_BOARD_MESSAGE: Record<NotationLanguage, string> = {
+  vi: 'Không thấy bàn cờ trong ảnh. Hãy mở ván cờ của bạn trước, rồi thử lại.',
+  en: 'No board in this picture. Open your Xiangqi game first, then try again.',
+  zh: '图片中没有棋盘。请先打开您的象棋对局，然后重试。',
+};
 
 /**
  * Orchestrates the product flow:
@@ -122,7 +135,13 @@ export class AnalysisService {
   async extractBoard(params: ExtractScreenshotParams): Promise<ExtractionResult> {
     const { visionName, pieces, sideToMove, visionWarnings } = await this.runVision(params);
     // Repair the (imperfect) AI board; throws NO_BOARD_DETECTED on an empty one.
-    const { board, fen } = this.prepareBoard(pieces, sideToMove, visionWarnings, true);
+    const { board, fen } = this.prepareBoard(
+      pieces,
+      sideToMove,
+      visionWarnings,
+      true,
+      params.language ?? 'vi',
+    );
     return {
       extractionId: uuidv4(),
       board: {
@@ -232,6 +251,7 @@ export class AnalysisService {
       args.sideToMove,
       args.incomingWarnings,
       args.lenient,
+      language,
     );
 
     // Board stage: let a streaming caller show the recognized position while
@@ -356,6 +376,7 @@ export class AnalysisService {
     sideToMove: SideToMove,
     incomingWarnings: string[],
     lenient: boolean,
+    language: NotationLanguage,
   ): { pieces: BoardPiece[]; board: NormalizedBoard; fen: string } {
     let pieces: BoardPiece[];
     const preWarnings: string[] = [];
@@ -365,7 +386,7 @@ export class AnalysisService {
       preWarnings.push(...repaired.warnings);
       if (pieces.length === 0) {
         throw new BadRequestException({
-          message: 'No Xiangqi board was detected in the screenshot.',
+          message: NO_BOARD_MESSAGE[language],
           code: 'NO_BOARD_DETECTED',
           details: [
             'Make sure the whole board is clearly visible, then try again. ' +

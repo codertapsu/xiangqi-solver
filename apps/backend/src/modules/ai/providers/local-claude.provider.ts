@@ -2,6 +2,7 @@ import {
   HttpException,
   Injectable,
   Logger,
+  OnModuleDestroy,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -57,6 +58,8 @@ const FORGET_TIMEOUT_MS = 40_000;
 const FORGET_RETRY_MS = 3_000;
 /** For this long. */
 const FORGET_FOR_MS = 60_000;
+/** How long a shutdown waits for its deletes to be sent (PM2 kills after 1.6 s). */
+const SHUTDOWN_FORGET_MS = 1_000;
 
 /** Names the conversation to go on in; every answer names the one it went on in. */
 const CONVERSATION_HEADER = 'x-conversation-id';
@@ -156,6 +159,8 @@ interface DeviceConversation {
   next?: { id: string; answeredAt: number };
   /** One is being prepared. */
   preparing?: boolean;
+  /** Deletes it once no read can go on in it any more (see keepUntilIdle). */
+  expiry?: NodeJS.Timeout;
 }
 
 /** Where a request goes: its folder, and the conversation to go on in (none = a new one). */
@@ -305,6 +310,11 @@ const delay = (ms: number): Promise<void> =>
  *   device's next read goes on in that. No read waits for it: until it is ready,
  *   reads go on in the full one.
  *
+ * **Nothing is kept longer than it is useful.** The conversations hold the users'
+ * screenshots, and forgetting one deletes them for good on the server. So one
+ * that no read can go on in any more is forgotten right away: after that idle
+ * time, when a fresh one takes over, and on a shutdown.
+ *
  * What a device's conversation is lives in memory: after a restart each device
  * starts fresh once. Two reads get a one-off conversation instead, which leaves
  * the device's alone: one without a device ID (strangers are never merged), and
@@ -330,7 +340,7 @@ const delay = (ms: number): Promise<void> =>
  * `AI_LOCAL_VISION_PROVIDER`, which selects at most one of them.
  */
 @Injectable()
-export class LocalClaudeVisionProvider implements AiVisionProvider {
+export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDestroy {
   readonly name = 'local-claude';
   private readonly logger = new Logger(LocalClaudeVisionProvider.name);
 
@@ -340,6 +350,8 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
   private readonly conversations = new LruCache<DeviceConversation>(REMEMBERED_FOLDERS);
   /** Conversations being prepared right now (see prepareNext). */
   private preparing = 0;
+  /** The conversations a shutdown has to forget, each with how to. */
+  private readonly kept = new Map<DeviceConversation, () => Promise<unknown>[]>();
 
   constructor(
     private readonly config: ConfigService,
@@ -347,6 +359,18 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     /** Told of every answered read; see LocalClaudeGroupingCheck. */
     @Optional() private readonly groupingCheck?: LocalClaudeGroupingCheck,
   ) {}
+
+  /**
+   * After a restart nobody knows these conversations any more, and each device
+   * starts fresh, so they go now. One try each: the server carries a delete out
+   * even when this process is gone before the answer.
+   */
+  async onModuleDestroy(): Promise<void> {
+    const deletes = [...this.kept.values()].flatMap((forget) => forget());
+    for (const conversation of this.kept.keys()) clearTimeout(conversation.expiry);
+    this.kept.clear();
+    await Promise.race([Promise.allSettled(deletes), delay(SHUTDOWN_FORGET_MS)]);
+  }
 
   async extractBoardState(input: ExtractBoardStateInput): Promise<ExtractBoardStateResult> {
     const settings = this.settingsFor(input);
@@ -426,8 +450,15 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     startedAt: number,
   ): Promise<ExtractBoardStateResult> {
     let conversation = this.conversationFor(clientId, settings);
+    clearTimeout(conversation.expiry); // Not while a read is in it; set again below.
     let use: ConversationUse = conversation.id ? 'continued' : 'new';
-    let exchange = await this.send(clientId, conversation, settings, input, deadline, startedAt);
+    let exchange: Exchange;
+    try {
+      exchange = await this.send(clientId, conversation, settings, input, deadline, startedAt);
+    } catch (err) {
+      this.keepUntilIdle(clientId, conversation, settings);
+      throw err;
+    }
     if (conversation.id && isGone(exchange)) {
       this.logger.log(
         `Local Claude conversation ${conversation.id} is gone; starting the folder's next one fresh.`,
@@ -461,6 +492,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     else if (mayHoldTheTurn(exchange)) {
       this.leave(clientId, conversation, settings, 'ended a read without an answer');
     }
+    this.keepUntilIdle(clientId, conversation, settings);
     const result = this.answer(exchange, settings, input, startedAt, use);
     if (this.isFull(conversation, settings)) {
       void this.prepareNext(clientId, conversation, settings, input, result);
@@ -504,7 +536,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
         `Local Claude conversation ${current.id ?? '(none)'} had no read for ` +
           `${Math.round(idleMs / 60_000)} min; starting the folder's next one fresh.`,
       );
-      this.conversations.delete(clientId);
+      this.drop(clientId, current);
       for (const id of [current.id, current.next?.id]) {
         if (id) void this.forget(clientId, id, settings, 'had no read for a while');
       }
@@ -548,13 +580,44 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
     if (conversation.next) {
       // Prepared from an answered board, so it holds no unanswered one.
       const { id, answeredAt } = conversation.next;
-      this.conversations.set(clientId, { id, reads: 1, answeredAt });
+      const prepared: DeviceConversation = { id, reads: 1, answeredAt };
+      this.conversations.set(clientId, prepared);
+      this.keepUntilIdle(clientId, prepared, settings);
     }
     if (conversation.id) void this.forget(clientId, conversation.id, settings, why);
   }
 
   private drop(clientId: string, conversation: DeviceConversation): void {
+    clearTimeout(conversation.expiry);
+    this.kept.delete(conversation);
     if (this.conversations.get(clientId) === conversation) this.conversations.delete(clientId);
+  }
+
+  /**
+   * Forgets the folder's conversation once it had no read for
+   * LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES: the device's next read starts fresh
+   * then, so all it would still do is hold the user's screenshots. Called after
+   * every read in it; each one starts the time again.
+   */
+  private keepUntilIdle(
+    clientId: string,
+    conversation: DeviceConversation,
+    settings: ReadSettings,
+  ): void {
+    clearTimeout(conversation.expiry);
+    if (!conversation.id || this.conversations.get(clientId) !== conversation) return;
+    const ids = (): string[] =>
+      [conversation.id, conversation.next?.id].filter((id): id is string => Boolean(id));
+    this.kept.set(conversation, () => ids().map((id) => this.tryForget(clientId, id, settings)));
+    if (settings.freshAfterIdleMs <= 0) return;
+    conversation.expiry = setTimeout(() => {
+      const idle = ids();
+      this.drop(clientId, conversation);
+      for (const id of idle) {
+        void this.forget(clientId, id, settings, 'had no read for a while');
+      }
+    }, settings.freshAfterIdleMs);
+    conversation.expiry.unref?.();
   }
 
   private isFull(conversation: DeviceConversation, settings: ReadSettings): boolean {
@@ -632,7 +695,9 @@ export class LocalClaudeVisionProvider implements AiVisionProvider {
       if (this.conversations.get(clientId) === conversation) conversation.next = next;
       // The full one was left meanwhile (a failed read); nothing has replaced it yet.
       else if (!this.conversations.get(clientId)) {
-        this.conversations.set(clientId, { ...next, reads: 1 });
+        const prepared: DeviceConversation = { ...next, reads: 1 };
+        this.conversations.set(clientId, prepared);
+        this.keepUntilIdle(clientId, prepared, settings);
       } else void this.forget(clientId, id, settings, 'was no longer needed');
     } catch (err) {
       this.logger.warn(
