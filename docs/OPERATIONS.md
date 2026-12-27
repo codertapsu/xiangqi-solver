@@ -822,7 +822,9 @@ Eight people who installed between 23 and 27 December sent a picture. Two things
 - **For half of them the first picture had no board in it.** They tapped the floating button
   before opening their game. The answer was one English sentence. It now comes in the
   request's `language` (Vietnamese when the app sends none) and says what to do: open the
-  game first, then try again.
+  game first, then try again. So do the two sentences for a board without a move (a general
+  is not in the picture, or the engine finds none). App 1.1.3 also shows a tip beside the
+  floating button until the first analysis.
 - **Four of the seven who got a board read stopped at exactly 10 boards,** the number of free
   hints. The admin screen had said 5 since 24 December, but `POST /api/hints/claim`, which
   sets the app's balance, still used `HINTS_FREE_ON_INSTALL` from the server `.env`. The
