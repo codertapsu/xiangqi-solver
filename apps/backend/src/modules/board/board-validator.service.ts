@@ -1,4 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { BOARD_NOTES } from './board-notes';
+import { NotationLanguage } from './move-notation.service';
 import {
   BoardPiece,
   MAX_FILE,
@@ -82,10 +84,11 @@ export class BoardValidatorService {
    *
    * The result is always a board with at most one piece per square and legal
    * per-type counts. It may still be missing a general; the caller decides
-   * whether that is analyzable.
+   * whether that is analyzable. The warnings are in `language`.
    */
-  repair(pieces: BoardPiece[]): RepairOutcome {
+  repair(pieces: BoardPiece[], language: NotationLanguage = 'en'): RepairOutcome {
     const warnings: string[] = [];
+    const notes = BOARD_NOTES[language];
     if (!Array.isArray(pieces) || pieces.length === 0) {
       return { pieces: [], warnings };
     }
@@ -101,9 +104,7 @@ export class BoardValidatorService {
         p.rank <= MAX_RANK,
     );
     if (inRange.length !== pieces.length) {
-      warnings.push(
-        `Ignored ${pieces.length - inRange.length} piece(s) with out-of-range coordinates.`,
-      );
+      warnings.push(notes.outOfRange(pieces.length - inRange.length));
     }
 
     // 2. One piece per square — keep the most confident on a collision.
@@ -120,9 +121,7 @@ export class BoardValidatorService {
       }
     }
     if (overlaps > 0) {
-      warnings.push(
-        `Resolved ${overlaps} overlapping piece(s) on the same point (kept the most confident).`,
-      );
+      warnings.push(notes.overlapping(overlaps));
     }
 
     // 3. Cap each side's per-type counts.
@@ -146,9 +145,7 @@ export class BoardValidatorService {
       }
     }
     if (trimmed > 0) {
-      warnings.push(
-        `Ignored ${trimmed} piece(s) beyond the legal count for their type (kept the most confident).`,
-      );
+      warnings.push(notes.tooMany(trimmed));
     }
 
     return { pieces: kept, warnings };

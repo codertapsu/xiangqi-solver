@@ -7,6 +7,7 @@ import {
   ExtractBoardStateResult,
 } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { AttemptResult, isTransientStatus, withRetries } from './vision-retry.util';
@@ -52,11 +53,11 @@ export class GeminiVisionProvider implements AiVisionProvider {
     const url = `${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent`;
 
     // The static prompt is a `systemInstruction` (identical every call) so
-    // Gemini's implicit prompt caching can reuse it; only the variable turn hint
-    // + image go in the user content. The hint part is omitted when absent.
+    // Gemini's implicit prompt caching can reuse it; only what varies per read
+    // + the image go in the user content. The text part is omitted when empty.
     const parts: unknown[] = [];
-    const hint = this.hintText(input.sideToMoveHint);
-    if (hint) parts.push({ text: hint });
+    const perRead = perReadText(input);
+    if (perRead) parts.push({ text: perRead });
     parts.push({
       inline_data: { mime_type: input.mimeType, data: input.imageBuffer.toString('base64') },
     });
@@ -126,13 +127,6 @@ export class GeminiVisionProvider implements AiVisionProvider {
     }
     if (rawText !== undefined) fields.rawResponseSnippet = rawText.slice(0, 2000);
     this.errorLog.log(category, fields);
-  }
-
-  /** The variable turn hint as a standalone user part (empty when none). */
-  private hintText(hint?: ExtractBoardStateInput['sideToMoveHint']): string {
-    return hint && hint !== 'unknown'
-      ? `HINT: The user indicated it is ${hint}'s turn to move.`
-      : '';
   }
 
   /**

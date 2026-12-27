@@ -89,17 +89,19 @@ describe('AnalysisService', () => {
     pieces: unknown[],
     providerName = 'mock',
     routings: unknown[] = [],
+    inputs: { language?: string }[] = [],
   ): AnalysisService {
     const config = buildConfig();
     const aiStub = {
       defaultProvider: 'mock',
       effectiveProviderName: (p?: string) => p ?? 'mock',
       extractBoardStateForRequest: async (
-        _input: unknown,
+        input: { language?: string },
         _provider: unknown,
         routing: unknown,
       ) => {
         routings.push(routing);
+        inputs.push(input);
         return {
           providerName,
           result: {
@@ -193,7 +195,7 @@ describe('AnalysisService', () => {
         pieces: buildStartPosition(),
       });
       expect(result.board.fen.split(' ')[1]).toBe('w');
-      expect(result.warnings.some((w) => /side to move is unknown/i.test(w))).toBe(true);
+      expect(result.warnings).toContain('Chưa rõ bên nào đi; tạm tính nước đi cho bên Đỏ.');
     });
 
     it('throws BadRequest on an invalid board', async () => {
@@ -327,7 +329,7 @@ describe('AnalysisService', () => {
         ]),
       );
       expect(result.bestMove).not.toBeNull();
-      expect(result.warnings.some((w) => /overlapping/i.test(w))).toBe(true);
+      expect(result.warnings).toEqual([expect.stringContaining('trùng vị trí')]);
     });
 
     it('returns the board + warning (no 400, null move) when a general is missing', async () => {
@@ -343,9 +345,19 @@ describe('AnalysisService', () => {
       // First, before any other warning: the app's floating panel shows only that one.
       expect(result.warnings).toEqual([
         'Không thấy tướng Đen. Hãy chụp lại cho rõ cả bàn cờ.',
-        expect.stringMatching(/overlapping/i),
+        expect.stringContaining('trùng vị trí'),
       ]);
       expect(result.board.pieces.length).toBeGreaterThan(0);
+    });
+
+    it("asks for the vision warnings in the request's language, Vietnamese when it has none", async () => {
+      const inputs: { language?: string }[] = [];
+      const svc = serviceWithExtraction(buildStartPosition(), 'mock', [], inputs);
+      const image = { imageBuffer: Buffer.from('x'), mimeType: 'image/png' };
+      await svc.analyzeScreenshot(image);
+      await svc.analyzeScreenshot({ ...image, language: 'en' });
+      await svc.extractBoard(image);
+      expect(inputs.map((i) => i.language)).toEqual(['vi', 'en', 'vi']);
     });
 
     it('names the missing general(s) in the language of the request', async () => {

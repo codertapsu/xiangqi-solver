@@ -225,3 +225,42 @@ describe('parseVisionResponse — grid-first output (compact prompt)', () => {
     expect(result.pieces).toHaveLength(0);
   });
 });
+
+describe('parseVisionResponse — notes that break the JSON', () => {
+  const board =
+    '{"boardDetected":true,"grid":["rheakaehr",".........",".c.....c.","p.p.p.p.p",".........",' +
+    '".........","P.P.P.P.P",".C.....C.",".........","RHEAKAEHR"],"redHomeAtTop":false,' +
+    '"sideToMove":"unknown","confidence":0.8,';
+
+  it('keeps the board, and the note, when its quotation marks are not escaped', () => {
+    const result = parseVisionResponse(
+      `${board}"warnings":["Pháo Đỏ ở hàng 8 bị nhãn "+10" che một phần."]}`,
+    );
+    expect(result.boardDetected).toBe(true);
+    expect(result.pieces).toHaveLength(32);
+    expect(result.confidence).toBe(0.8);
+    expect(result.warnings).toEqual(['Pháo Đỏ ở hàng 8 bị nhãn "+10" che một phần.']);
+  });
+
+  it('keeps several notes apart', () => {
+    const result = parseVisionResponse(
+      `${board}"warnings": [ "Mã Đen bị "Chiếu tướng!" che.", "Tốt Đỏ bị \\"+10\\" che." ] }`,
+    );
+    expect(result.pieces).toHaveLength(32);
+    expect(result.warnings).toEqual(['Mã Đen bị "Chiếu tướng!" che.', 'Tốt Đỏ bị "+10" che.']);
+  });
+
+  it('keeps the board of an answer that ends in the middle of a note', () => {
+    const result = parseVisionResponse(`${board}"warnings":["Pháo Đỏ ở hà`);
+    expect(result.pieces).toHaveLength(32);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('still rejects an answer whose board is broken', () => {
+    expect(() => parseVisionResponse('{"boardDetected":true,"grid":["rheak')).toThrow('non-JSON');
+    expect(() =>
+      parseVisionResponse('{"boardDetected":true,"grid":["rheak ,"warnings":["x"]}'),
+    ).toThrow('non-JSON');
+    expect(() => parseVisionResponse('I cannot read this board.')).toThrow('non-JSON');
+  });
+});

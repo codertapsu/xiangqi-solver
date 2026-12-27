@@ -1,3 +1,4 @@
+import { NotationLanguage } from '../board/move-notation.service';
 import { BoardPiece, SideToMove } from '../board/xiangqi.types';
 
 /** Input to the vision board-extraction step. */
@@ -5,6 +6,8 @@ export interface ExtractBoardStateInput {
   imageBuffer: Buffer;
   mimeType: string;
   sideToMoveHint?: SideToMove;
+  /** The user's language, which the `warnings` are written in; English when omitted. */
+  language?: NotationLanguage;
   /** Override the configured model for this one call (used by the accuracy
    *  cascade to re-read a weak board on a stronger model). */
   modelOverride?: string;

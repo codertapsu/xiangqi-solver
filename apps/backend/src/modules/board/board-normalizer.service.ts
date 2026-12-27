@@ -1,4 +1,6 @@
 import { Injectable } from '@nestjs/common';
+import { BOARD_NOTES } from './board-notes';
+import { NotationLanguage } from './move-notation.service';
 import { BoardPiece, NormalizedBoard, NormalizedPiece, SideToMove } from './xiangqi.types';
 
 /**
@@ -17,6 +19,7 @@ export class BoardNormalizerService {
     pieces: BoardPiece[],
     sideToMove: SideToMove,
     incomingWarnings: string[] = [],
+    language: NotationLanguage = 'en',
   ): NormalizedBoard {
     const warnings = [...incomingWarnings];
 
@@ -36,7 +39,7 @@ export class BoardNormalizerService {
     const confidence = this.aggregateConfidence(pieces);
 
     if (sideToMove === 'unknown') {
-      warnings.push('Side to move is unknown; defaulting engine analysis to Red to move.');
+      warnings.push(BOARD_NOTES[language].unknownSide);
     }
 
     return {

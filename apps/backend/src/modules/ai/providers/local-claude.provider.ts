@@ -14,6 +14,7 @@ import {
   ExtractBoardStateResult,
 } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { LruCache } from '../../../common/utils/lru-cache';
@@ -106,7 +107,7 @@ THIS CONVERSATION
 - It can hold many board reads. Each user message carries ONE new screenshot.
 - Read ONLY the image in the latest user message. Boards in earlier messages are history: never copy, merge, or carry over pieces from them, even when the new position looks similar.`;
 
-/** The text sent with each image; the side hint, when there is one, follows it. */
+/** The text sent with each image; what varies per read (see perReadText) follows it. */
 const READ_THIS_IMAGE =
   'Read the board in the image attached to this message, and only that board.';
 
@@ -945,7 +946,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
   }
 
   private bodyFor(settings: ReadSettings, input: ExtractBoardStateInput): Record<string, unknown> {
-    const hint = this.hintText(input.sideToMoveHint);
+    const perRead = perReadText(input);
     return {
       // Left out when blank: the server's default model applies.
       ...(settings.model ? { model: settings.model } : {}),
@@ -963,7 +964,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
                 data: input.imageBuffer.toString('base64'),
               },
             },
-            { type: 'text', text: hint ? `${READ_THIS_IMAGE}\n\n${hint}` : READ_THIS_IMAGE },
+            { type: 'text', text: perRead ? `${READ_THIS_IMAGE}\n\n${perRead}` : READ_THIS_IMAGE },
           ],
         },
       ],
@@ -1204,12 +1205,6 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
     const part = (type: Intl.DateTimeFormatPartTypes): string =>
       parts.find((p) => p.type === type)?.value ?? '';
     return `${part('year')}-${part('month')}-${part('day')}`;
-  }
-
-  private hintText(hint?: ExtractBoardStateInput['sideToMoveHint']): string {
-    return hint && hint !== 'unknown'
-      ? `HINT: The user indicated it is ${hint}'s turn to move.`
-      : '';
   }
 
   /**

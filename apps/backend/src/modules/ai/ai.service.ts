@@ -94,7 +94,8 @@ const VISION_CACHE_ENTRIES = 100;
  * Cross-cutting solve-latency work happens here, once, for every provider:
  * - the upload is downscaled/recompressed to the provider's own pixel budget
  *   (ImagePreprocessService) before being base64'd, and
- * - results are memoized by (provider, side hint, image hash) in a small LRU.
+ * - results are memoized by (provider, side hint, language, image hash) in a
+ *   small LRU.
  */
 @Injectable()
 export class AiService {
@@ -421,7 +422,7 @@ export class AiService {
     // Key on the ORIGINAL upload bytes so a cache hit skips both the LLM call
     // and the (sharp) preprocessing work entirely.
     const hash = createHash('sha256').update(input.imageBuffer).digest('hex');
-    const key = `${impl.name}|${input.sideToMoveHint ?? 'unknown'}|${hash}`;
+    const key = `${impl.name}|${input.sideToMoveHint ?? 'unknown'}|${input.language ?? 'en'}|${hash}`;
 
     const hit = this.cache.get(key);
     // Clone: downstream repair/normalize steps reorder piece arrays in place.
@@ -455,6 +456,7 @@ export class AiService {
       imageBuffer: buffer,
       mimeType,
       sideToMoveHint: input.sideToMoveHint,
+      language: input.language,
       timeoutMs: input.timeoutMs,
       deviceId: input.deviceId,
       clientIp: input.clientIp,

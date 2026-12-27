@@ -7,6 +7,7 @@ import {
   ExtractBoardStateResult,
 } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 
@@ -66,11 +67,11 @@ export class LocalCodexVisionProvider implements AiVisionProvider {
     );
     const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat`;
     const dataUrl = `data:${input.mimeType};base64,${input.imageBuffer.toString('base64')}`;
-    const hint = this.hintText(input.sideToMoveHint);
+    const perRead = perReadText(input);
     const startedAt = Date.now();
 
     const body = {
-      message: hint ? `${BOARD_EXTRACTION_PROMPT}\n\n${hint}` : BOARD_EXTRACTION_PROMPT,
+      message: perRead ? `${BOARD_EXTRACTION_PROMPT}\n\n${perRead}` : BOARD_EXTRACTION_PROMPT,
       image_data_url: dataUrl,
       delete_after_response: true,
       ...(model ? { model } : {}),
@@ -293,12 +294,6 @@ export class LocalCodexVisionProvider implements AiVisionProvider {
 
   private asErrorEnvelope(value: unknown): CodexErrorEnvelope | undefined {
     return value !== null && typeof value === 'object' ? (value as CodexErrorEnvelope) : undefined;
-  }
-
-  private hintText(hint?: ExtractBoardStateInput['sideToMoveHint']): string {
-    return hint && hint !== 'unknown'
-      ? `HINT: The user indicated it is ${hint}'s turn to move.`
-      : '';
   }
 
   /**

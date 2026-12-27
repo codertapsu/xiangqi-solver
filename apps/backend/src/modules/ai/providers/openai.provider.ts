@@ -7,6 +7,7 @@ import {
   ExtractBoardStateResult,
 } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { AttemptResult, isTransientStatus, withRetries } from './vision-retry.util';
@@ -52,12 +53,12 @@ export class OpenAiVisionProvider implements AiVisionProvider {
     const dataUrl = `data:${input.mimeType};base64,${input.imageBuffer.toString('base64')}`;
 
     // The static prompt is a SYSTEM message (identical every call) so OpenAI's
-    // automatic prompt caching can reuse it; only the variable turn hint + the
+    // automatic prompt caching can reuse it; only what varies per read + the
     // image go in the user message. The user-text part is omitted when there's
-    // no hint, keeping the cached prefix maximal.
+    // nothing to say, keeping the cached prefix maximal.
     const userContent: unknown[] = [];
-    const hint = this.hintText(input.sideToMoveHint);
-    if (hint) userContent.push({ type: 'text', text: hint });
+    const perRead = perReadText(input);
+    if (perRead) userContent.push({ type: 'text', text: perRead });
     // "high" detail lets the model resolve the small piece characters on a busy
     // board, which materially improves recognition accuracy.
     userContent.push({ type: 'image_url', image_url: { url: dataUrl, detail: 'high' } });
@@ -135,13 +136,6 @@ export class OpenAiVisionProvider implements AiVisionProvider {
     }
     if (rawText !== undefined) fields.rawResponseSnippet = rawText.slice(0, 2000);
     this.errorLog.log(category, fields);
-  }
-
-  /** The variable turn hint as a standalone user message (empty when none). */
-  private hintText(hint?: ExtractBoardStateInput['sideToMoveHint']): string {
-    return hint && hint !== 'unknown'
-      ? `HINT: The user indicated it is ${hint}'s turn to move.`
-      : '';
   }
 
   /**

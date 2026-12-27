@@ -209,6 +209,8 @@ export class AnalysisService {
           imageBuffer: params.imageBuffer,
           mimeType: params.mimeType,
           sideToMoveHint: params.sideToMove,
+          // Vietnamese-first, like the rest of what the app shows.
+          language: params.language ?? 'vi',
         },
         params.provider,
         {
@@ -408,7 +410,7 @@ export class AnalysisService {
     let pieces: BoardPiece[];
     const preWarnings: string[] = [];
     if (lenient) {
-      const repaired = this.validator.repair(rawPieces);
+      const repaired = this.validator.repair(rawPieces, language);
       pieces = repaired.pieces;
       preWarnings.push(...repaired.warnings);
       if (pieces.length === 0) {
@@ -426,10 +428,12 @@ export class AnalysisService {
       pieces = rawPieces;
     }
 
-    const board = this.normalizer.normalize(pieces, sideToMove, [
-      ...incomingWarnings,
-      ...preWarnings,
-    ]);
+    const board = this.normalizer.normalize(
+      pieces,
+      sideToMove,
+      [...incomingWarnings, ...preWarnings],
+      language,
+    );
     const fen = this.fenService.toFen(board.pieces, board.sideToMove);
     return { pieces, board, fen };
   }

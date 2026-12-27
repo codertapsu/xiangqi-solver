@@ -309,6 +309,18 @@ describe('LocalClaudeVisionProvider', () => {
       expect(text.text).toContain("it is red's turn to move");
     });
 
+    it("asks for warnings in the user's language, in the message and not the system prompt", async () => {
+      const calls = scriptFetch([message()]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState({ ...input, language: 'vi' });
+
+      const body = bodyOf(calls[0]);
+      expect(body.messages[0].content[1].text).toContain('in Vietnamese');
+      // Identical for every language: a running Claude Code process serves only its own prompt.
+      expect(body.system).toBe(LOCAL_CLAUDE_SYSTEM_PROMPT);
+    });
+
     it('leaves the side hint out when there is none', async () => {
       const calls = scriptFetch([message()]);
       const provider = new LocalClaudeVisionProvider(configWith(), errorLog);

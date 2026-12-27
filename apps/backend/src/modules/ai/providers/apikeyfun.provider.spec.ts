@@ -88,6 +88,12 @@ describe('ApikeyFunVisionProvider (streaming, OpenAI-compatible)', () => {
     expect((captured.messages as { role: string }[])[0].role).toBe('system');
     expect(headers.Accept).toBe('text/event-stream');
     expect(headers.Authorization).toBe('Bearer sk-test');
+
+    // The language of the warnings goes with the image, not in the static prompt.
+    await provider.extractBoardState({ ...input, language: 'vi' });
+    const [system, user] = captured.messages as { content: string | { text?: string }[] }[];
+    expect(system.content).not.toContain('Vietnamese');
+    expect((user.content as { text?: string }[])[0].text).toContain('in Vietnamese');
     expect(logMock).not.toHaveBeenCalled();
   });
 

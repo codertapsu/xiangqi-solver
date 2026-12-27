@@ -134,5 +134,23 @@ describe('BoardValidatorService', () => {
       expect(repaired).toHaveLength(2);
       expect(warnings.some((w) => /out-of-range/i.test(w))).toBe(true);
     });
+
+    it("says what it changed in the user's language", () => {
+      const pieces: BoardPiece[] = [
+        ...kings(),
+        { color: 'red', type: 'pawn', file: 99, rank: 3 }, // off the board
+        { color: 'red', type: 'rook', file: 0, rank: 0, confidence: 0.4 },
+        { color: 'red', type: 'cannon', file: 0, rank: 0, confidence: 0.9 }, // same point
+        { color: 'red', type: 'cannon', file: 1, rank: 2, confidence: 0.9 },
+        { color: 'red', type: 'cannon', file: 5, rank: 2, confidence: 0.2 }, // 3rd cannon
+      ];
+      expect(validator.repair(pieces, 'vi').warnings).toEqual([
+        'Đã bỏ qua 1 quân nằm ngoài bàn cờ.',
+        'Có 1 quân trùng vị trí với quân khác; đã giữ quân đọc rõ hơn.',
+        'Đã bỏ qua 1 quân vượt quá số lượng cho phép của loại quân đó.',
+      ]);
+      expect(validator.repair(pieces, 'zh').warnings.join('')).toMatch(/^已忽略 1 个/);
+      expect(validator.repair(pieces).warnings).toEqual(validator.repair(pieces, 'en').warnings);
+    });
   });
 });

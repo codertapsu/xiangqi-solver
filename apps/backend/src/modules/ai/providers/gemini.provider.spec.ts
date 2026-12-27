@@ -75,6 +75,12 @@ describe('GeminiVisionProvider', () => {
     expect(result.boardDetected).toBe(true);
     expect(captured.systemInstruction).toEqual({ parts: [{ text: BOARD_EXTRACTION_PROMPT }] });
     expect((captured.generationConfig as Record<string, unknown>).maxOutputTokens).toBe(1536);
+
+    // The language of the warnings goes with the image, not in the static prompt.
+    await provider.extractBoardState({ ...input, language: 'vi' });
+    expect(captured.systemInstruction).toEqual({ parts: [{ text: BOARD_EXTRACTION_PROMPT }] });
+    const [{ parts }] = captured.contents as { parts: { text?: string }[] }[];
+    expect(parts[0].text).toContain('in Vietnamese');
     expect(logMock).not.toHaveBeenCalled();
   });
 

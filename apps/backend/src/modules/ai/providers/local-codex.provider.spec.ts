@@ -119,6 +119,11 @@ describe('LocalCodexVisionProvider', () => {
     expect(body).not.toHaveProperty('model');
     expect(body).not.toHaveProperty('config');
     expect(requestedOptions?.headers).toEqual({ 'Content-Type': 'application/json' });
+
+    await provider.extractBoardState({ ...input, language: 'vi' });
+    const { message } = JSON.parse(requestedOptions?.body as string) as { message: string };
+    expect(message.startsWith(`${BOARD_EXTRACTION_PROMPT}\n\nHINT: `)).toBe(true);
+    expect(message).toContain('in Vietnamese');
     expect(logMock).not.toHaveBeenCalled();
   });
 

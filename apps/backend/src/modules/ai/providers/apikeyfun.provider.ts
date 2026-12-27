@@ -7,6 +7,7 @@ import {
   ExtractBoardStateResult,
 } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { AttemptResult, isTransientStatus, withRetries } from './vision-retry.util';
@@ -29,8 +30,8 @@ const REQUEST_TIMEOUT_MS = 60_000;
  * (`/v1/chat/completions`, `Bearer` auth). It is driven over Server-Sent Events
  * (`stream: true`): the deltas are accumulated into the full board JSON, then
  * parsed by the shared parser. The message shape mirrors the OpenAI provider
- * (static prompt as a SYSTEM message for prompt caching; the turn hint + image
- * in the user message), and it reuses the shared retry policy + output-token
+ * (static prompt as a SYSTEM message for prompt caching; what varies per read +
+ * the image in the user message), and it reuses the shared retry policy + output-token
  * cap + per-call model override. If APIKEYFUN_API_KEY is missing, it fails
  * clearly and points the user to provider=mock.
  */
@@ -60,10 +61,10 @@ export class ApikeyFunVisionProvider implements AiVisionProvider {
     const dataUrl = `data:${input.mimeType};base64,${input.imageBuffer.toString('base64')}`;
 
     // Static prompt as a SYSTEM message (identical every call → prompt-cacheable);
-    // only the variable turn hint + image go in the user message.
+    // only what varies per read + the image go in the user message.
     const userContent: unknown[] = [];
-    const hint = this.hintText(input.sideToMoveHint);
-    if (hint) userContent.push({ type: 'text', text: hint });
+    const perRead = perReadText(input);
+    if (perRead) userContent.push({ type: 'text', text: perRead });
     userContent.push({ type: 'image_url', image_url: { url: dataUrl } });
 
     const body = {
@@ -277,13 +278,6 @@ export class ApikeyFunVisionProvider implements AiVisionProvider {
       s.includes('try_again') ||
       s.includes('temporarily')
     );
-  }
-
-  /** The variable turn hint as a standalone user message (empty when none). */
-  private hintText(hint?: ExtractBoardStateInput['sideToMoveHint']): string {
-    return hint && hint !== 'unknown'
-      ? `HINT: The user indicated it is ${hint}'s turn to move.`
-      : '';
   }
 
   /** Append a failure to the date-grouped error log (never the key/image bytes). */

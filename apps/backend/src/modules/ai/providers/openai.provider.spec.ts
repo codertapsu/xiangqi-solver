@@ -239,6 +239,12 @@ describe('OpenAiVisionProvider retry + request shape', () => {
     expect(messages[0]).toEqual({ role: 'system', content: BOARD_EXTRACTION_PROMPT });
     expect(messages[1].role).toBe('user');
     expect(captured.max_completion_tokens).toBe(1536);
+
+    // The language of the warnings goes with the image, not in the static prompt.
+    await provider.extractBoardState({ ...input, language: 'vi' });
+    const again = captured.messages as { role: string; content: { text?: string }[] }[];
+    expect(again[0]).toEqual({ role: 'system', content: BOARD_EXTRACTION_PROMPT });
+    expect(again[1].content[0].text).toContain('in Vietnamese');
   });
 
   it('does NOT retry a truncated (finish_reason=length) empty response — surfaces a clear error', async () => {

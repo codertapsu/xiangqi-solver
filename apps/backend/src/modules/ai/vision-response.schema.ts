@@ -83,6 +83,30 @@ export function stripCodeFences(text: string): string {
   return (fenceMatch ? fenceMatch[1] : trimmed).trim();
 }
 
+/**
+ * The model's answer as JSON. `warnings` is its only free text and its last
+ * field, so a quotation mark that is not escaped in a note breaks the JSON, but
+ * not the board before it. The board is kept then, and the notes are taken as
+ * they stand: one bad character must not cost the user the whole read.
+ */
+function parseAnswer(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    const at = text.indexOf('"warnings"');
+    if (at < 0) throw err;
+    const board = JSON.parse(`${text.slice(0, at)}"warnings":[]}`) as Record<string, unknown>;
+    const notes = /\[\s*"([\s\S]*)"\s*\]/.exec(text.slice(at))?.[1] ?? '';
+    return {
+      ...board,
+      warnings: notes
+        .split(/"\s*,\s*"/)
+        .map((note) => note.replace(/\\"/g, '"').trim())
+        .filter(Boolean),
+    };
+  }
+}
+
 /** Expand FEN-style digit runs ("2p2c3" -> "..p..c...") some models emit. */
 function expandDigitRuns(line: string): string {
   return line.replace(/[1-9]/g, (d) => '.'.repeat(Number(d)));
@@ -176,7 +200,7 @@ export function parseVisionResponse(rawText: string): ExtractBoardStateResult {
   const cleaned = stripCodeFences(rawText);
   let json: unknown;
   try {
-    json = JSON.parse(cleaned);
+    json = parseAnswer(cleaned);
   } catch {
     throw new Error('Vision provider returned non-JSON output.');
   }

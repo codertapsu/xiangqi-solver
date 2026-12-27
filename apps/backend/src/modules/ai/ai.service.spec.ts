@@ -124,6 +124,15 @@ describe('AiService extraction cache', () => {
     expect(failing.calls).toBe(2);
   });
 
+  it("passes the user's language on, and keeps a board per language: its warnings differ", async () => {
+    const read = jest.spyOn(counting, 'extractBoardState');
+    const input: ExtractBoardStateInput = { imageBuffer: image, mimeType: 'image/png' };
+    await service.extractBoardState({ ...input, language: 'vi' });
+    await service.extractBoardState({ ...input, language: 'vi' });
+    await service.extractBoardState({ ...input, language: 'en' });
+    expect(read.mock.calls.map(([sent]) => sent.language)).toEqual(['vi', 'en']);
+  });
+
   it('different image bytes or hints are different cache entries', async () => {
     await service.extractBoardState({ imageBuffer: image, mimeType: 'image/png' });
     await service.extractBoardState({
