@@ -112,6 +112,23 @@ void main() {
     expect(find.text('Back to Home'), findsOneWidget);
   });
 
+  testWidgets('a picture without a board says to open the game', (tester) async {
+    await pump(
+      tester,
+      status: const AnalysisError(
+        ServerFailure('From the server.', code: 'NO_BOARD_DETECTED'),
+      ),
+    );
+    expect(find.text('No board in the picture'), findsOneWidget);
+    expect(
+      find.text('Take the screenshot while your game is open, with the whole board in view.'),
+      findsOneWidget,
+    );
+    expect(find.text('Back to Home'), findsOneWidget);
+    expect(find.text('Retry'), findsNothing);
+    expect(find.textContaining('NO_BOARD'), findsNothing);
+  });
+
   testWidgets('reopens a saved analysis from history', (tester) async {
     final entry = HistoryEntry.fromResult(openingResult(id: 'saved-1'));
     await pump(tester, historyId: 'saved-1', history: [entry]);

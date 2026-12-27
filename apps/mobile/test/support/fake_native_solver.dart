@@ -20,6 +20,12 @@ class FakeNativeSolver implements NativeSolverPlatform {
   /// Native calls, in order (e.g. `requestOverlayPermission`, `startSolverMode`).
   final List<String> calls = [];
 
+  /// The tip of each start, `null` for a start without one.
+  final List<({String title, String detail})?> startTips = [];
+
+  /// What the overlay's panel was told to show, in order.
+  final List<({String title, String? detail, String kind})> overlayTexts = [];
+
   void emit(NativeSolverEvent event) => _events.add(event);
 
   @override
@@ -48,7 +54,10 @@ class FakeNativeSolver implements NativeSolverPlatform {
     return captureGranted;
   }
   @override
-  Future<void> startSolverMode() async => calls.add('startSolverMode');
+  Future<void> startSolverMode({({String title, String detail})? tip}) async {
+    calls.add('startSolverMode');
+    startTips.add(tip);
+  }
 
   // --- Unused by the current tests: benign defaults. ---
   @override
@@ -60,7 +69,7 @@ class FakeNativeSolver implements NativeSolverPlatform {
     required String title,
     String? detail,
     required String kind,
-  }) async {}
+  }) async => overlayTexts.add((title: title, detail: detail, kind: kind));
   @override
   Future<void> startRegionSelection() async {}
   @override

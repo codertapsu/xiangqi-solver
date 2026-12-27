@@ -25,7 +25,7 @@ class NoopNativeSolver implements NativeSolverPlatform {
   Future<bool> requestScreenCapturePermission() async => false;
 
   @override
-  Future<void> startSolverMode() async {}
+  Future<void> startSolverMode({({String title, String detail})? tip}) async {}
 
   @override
   Future<void> stopSolverMode() async {}

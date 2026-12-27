@@ -150,7 +150,9 @@ that moved) with the best-move arrow; *Top moves* as rows that redraw the arrow 
 tapped (when the engine returned more than one); warnings as a callout; *Technical
 details* collapsed. While the engine is still thinking, the recognized board is already
 on screen. Errors offer **Try again** (re-runs the same image) and, when out of hints,
-**Get more hints**. A light haptic marks a finished analysis.
+**Get more hints** (its text mentions ads only while rewarded ads are on). A picture
+without a board has its own page: what is missing and what to do, with no *Try again*. A
+light haptic marks a finished analysis.
 
 **History.** Cards with a mini board and arrow, the move, the side and a relative time.
 Tapping opens the full result again (`/history/:id`). Swipe to delete one entry, with
@@ -171,6 +173,12 @@ admin).
 gold hairline; gold result text, soft cinnabar for errors; a bronze crop button, a
 cinnabar/ink side pill and a lacquer stop button. Its labels, the capture-area selector
 and the Solver Mode notification follow the in-app language, not the phone's.
+
+For someone who has no analysis yet, the panel is open from the start with what to do
+first: *Open your game first. Then tap this button to see the best move.* It closes with
+the first tap. Half of the new users' first pictures were of their home screen (December
+2026). When a picture has no board, or the hints are used up, the panel says what to do
+from there.
 
 ---
 

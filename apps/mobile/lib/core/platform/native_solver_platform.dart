@@ -27,8 +27,9 @@ abstract interface class NativeSolverPlatform {
   Future<bool> requestScreenCapturePermission();
 
   /// Starts the foreground service + floating overlay. Requires overlay and
-  /// projection permissions to have been granted first.
-  Future<void> startSolverMode();
+  /// projection permissions to have been granted first. A [tip] is shown in the
+  /// overlay's panel from the start until the first tap on its button.
+  Future<void> startSolverMode({({String title, String detail})? tip});
 
   /// Stops the foreground service and removes the overlay.
   Future<void> stopSolverMode();

@@ -98,7 +98,18 @@ class OverlayService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            else -> showOverlay()
+            else -> {
+                showOverlay()
+                // In the start call, not through updateOverlay: there is no
+                // service to take that yet when Solver Mode has just started.
+                intent?.getStringExtra(Constants.KEY_TITLE)?.let { tip ->
+                    showResult(
+                        tip,
+                        intent.getStringExtra(Constants.KEY_DETAIL),
+                        Constants.OVERLAY_KIND_RESULT,
+                    )
+                }
+            }
         }
         return START_STICKY
     }
@@ -472,9 +483,12 @@ class OverlayService : Service() {
         var instance: OverlayService? = null
             private set
 
-        fun start(context: Context) {
+        /** Shows the widget, with a tip in its panel when there is a [tipTitle]. */
+        fun start(context: Context, tipTitle: String? = null, tipDetail: String? = null) {
             val intent = Intent(context, OverlayService::class.java).apply {
                 action = Constants.ACTION_START_OVERLAY
+                putExtra(Constants.KEY_TITLE, tipTitle)
+                putExtra(Constants.KEY_DETAIL, tipDetail)
             }
             // A plain started service is sufficient; the overlay window itself
             // requires SYSTEM_ALERT_WINDOW, not a foreground service type.

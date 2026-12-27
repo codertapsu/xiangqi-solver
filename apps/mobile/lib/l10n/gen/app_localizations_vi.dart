@@ -425,7 +425,7 @@ class AppLocalizationsVi extends AppLocalizations {
 
   @override
   String get hintsPacksUnavailable =>
-      'Các gói chưa khả dụng — hãy tạo sản phẩm trong Play Console (hoặc đăng nhập Cửa hàng Play) để bật mua hàng.';
+      'Không tải được các gói. Hãy kiểm tra bạn đã đăng nhập Cửa hàng Play, rồi thử lại.';
 
   @override
   String hintsPackTitle(int count) {
@@ -448,8 +448,11 @@ class AppLocalizationsVi extends AppLocalizations {
   String get hintsChipTooltip => 'Lượt gợi ý — chạm để nhận thêm';
 
   @override
-  String get hintsOutOfHints =>
-      'Bạn đã hết lượt — xem quảng cáo hoặc mua gói để tiếp tục phân tích.';
+  String get hintsOutOfHints => 'Mua thêm lượt để tiếp tục phân tích.';
+
+  @override
+  String get hintsOutOfHintsAds =>
+      'Xem quảng cáo hoặc mua gói lượt để tiếp tục phân tích.';
 
   @override
   String get solverStarted => 'Đã bật Chế độ Quân Sư.';
@@ -960,6 +963,26 @@ class AppLocalizationsVi extends AppLocalizations {
 
   @override
   String get resultOutOfHintsTitle => 'Bạn đã hết lượt';
+
+  @override
+  String get resultNoBoardTitle => 'Không thấy bàn cờ';
+
+  @override
+  String get resultNoBoardBody =>
+      'Hãy chụp màn hình khi ván cờ của bạn đang mở và thấy rõ cả bàn cờ.';
+
+  @override
+  String get overlayTipTitle => 'Mở ván cờ của bạn trước';
+
+  @override
+  String get overlayTipBody => 'Rồi chạm nút này để xem nước đi tốt nhất.';
+
+  @override
+  String get overlayNoBoardBody =>
+      'Hãy mở ván cờ của bạn trước, rồi chạm nút này.';
+
+  @override
+  String get overlayOutOfHintsBody => 'Mở Quân Sư Cờ Tướng để nhận thêm lượt.';
 
   @override
   String boardSemantics(String side, String move) {

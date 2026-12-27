@@ -281,7 +281,7 @@ class _HomePageState extends ConsumerState<HomePage> {
 
     // Out of hints on a cloud solve → open the "get more hints" sheet.
     ref.listen(analysisProvider, (prev, next) {
-      if (next is AnalysisError && next.failure.code == 'NO_HINTS') {
+      if (next is AnalysisError && next.failure.isOutOfHints) {
         showGetMoreHintsSheet(context);
       }
     });

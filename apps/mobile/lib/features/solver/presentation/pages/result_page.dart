@@ -806,7 +806,19 @@ class _ErrorView extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
     final notifier = ref.read(analysisProvider.notifier);
-    final outOfHints = failure.code == 'NO_HINTS';
+    if (failure.isNoBoard) {
+      // No retry: the same picture has no board the second time either.
+      return EmptyState(
+        icon: Icons.grid_off_rounded,
+        title: l10n.resultNoBoardTitle,
+        message: l10n.resultNoBoardBody,
+        action: FilledButton(
+          onPressed: () => context.pop(),
+          child: Text(l10n.actionBackHome),
+        ),
+      );
+    }
+    final outOfHints = failure.isOutOfHints;
     return EmptyState(
       icon: outOfHints ? Icons.lightbulb_outline_rounded : Icons.cloud_off_rounded,
       title: outOfHints ? l10n.resultOutOfHintsTitle : l10n.statusAnalysisFailed,

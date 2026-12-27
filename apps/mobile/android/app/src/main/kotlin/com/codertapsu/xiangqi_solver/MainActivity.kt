@@ -77,7 +77,7 @@ class MainActivity : FlutterActivity() {
                 requestScreenCapturePermission(result)
 
             Constants.METHOD_START_SOLVER_MODE ->
-                startSolverMode(result)
+                startSolverMode(call, result)
 
             Constants.METHOD_STOP_SOLVER_MODE ->
                 stopSolverMode(result)
@@ -181,8 +181,9 @@ class MainActivity : FlutterActivity() {
     /**
      * Starts Solver Mode only when BOTH overlay and projection are granted. If
      * either is missing we emit the matching permissionDenied event and refuse.
+     * A title and detail in the call are a tip for the overlay's panel.
      */
-    private fun startSolverMode(result: MethodChannel.Result) {
+    private fun startSolverMode(call: MethodCall, result: MethodChannel.Result) {
         if (!Settings.canDrawOverlays(this)) {
             SolverEventBus.emit(
                 Constants.EVENT_PERMISSION_DENIED,
@@ -209,7 +210,11 @@ class MainActivity : FlutterActivity() {
         }
 
         ScreenCaptureService.start(this)
-        OverlayService.start(this)
+        OverlayService.start(
+            this,
+            tipTitle = call.argument<String>(Constants.KEY_TITLE),
+            tipDetail = call.argument<String>(Constants.KEY_DETAIL),
+        )
         SolverController.setRunning(true)
         SolverEventBus.emit(Constants.EVENT_SOLVER_MODE_STARTED)
         result.success(null)

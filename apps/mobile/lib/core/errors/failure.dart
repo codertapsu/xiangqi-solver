@@ -15,6 +15,12 @@ sealed class Failure extends Equatable {
   /// [PlatformException]).
   final String? code;
 
+  /// The wallet is empty, so nothing was sent.
+  bool get isOutOfHints => code == 'NO_HINTS';
+
+  /// The picture has no board in it (the backend's code).
+  bool get isNoBoard => code == 'NO_BOARD_DETECTED';
+
   @override
   List<Object?> get props => [message, code];
 

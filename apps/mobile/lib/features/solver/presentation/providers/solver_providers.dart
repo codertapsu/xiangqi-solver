@@ -355,11 +355,10 @@ class SolverModeNotifier extends StateNotifier<SolverModeState> {
         // deliver it via a screenshotCaptured event — the SINGLE upload trigger.
         // We must NOT capture again here, or we'd upload twice and overwrite the
         // file mid-stream (the cause of the "Request aborted" errors).
-        state = state.copyWith(
-          lastEvent: event,
-          isBusy: true,
-          message: AppL10n.current.statusAnalyzing,
-        );
+        // No message either: the overlay shows its own spinner, and the app is
+        // usually in the background, where a snackbar waits until the app opens
+        // and then says "Analyzing…" long after the analysis is over.
+        state = state.copyWith(lastEvent: event, isBusy: true);
       case OverlayActionStopEvent():
         state = state.copyWith(lastEvent: event);
         unawaited(stop());
@@ -471,7 +470,7 @@ class SolverModeNotifier extends StateNotifier<SolverModeState> {
         );
         return;
       }
-      await _native.startSolverMode();
+      await _native.startSolverMode(tip: _startTip());
       // Final state is confirmed by the solverModeStarted event.
     } catch (e) {
       state = state.copyWith(
@@ -479,6 +478,15 @@ class SolverModeNotifier extends StateNotifier<SolverModeState> {
         message: AppL10n.current.solverFailedStart('$e'),
       );
     }
+  }
+
+  /// What to do first, shown beside the floating button until it is tapped, for
+  /// someone who has no analysis yet: half of the new users' first pictures
+  /// were of their phone's home screen, not of a game.
+  ({String title, String detail})? _startTip() {
+    if (_ref.read(historyRepositoryProvider).loadAll().isNotEmpty) return null;
+    final l10n = AppL10n.current;
+    return (title: l10n.overlayTipTitle, detail: l10n.overlayTipBody);
   }
 
   Future<void> stop() async {
@@ -638,8 +646,11 @@ class AnalysisNotifier extends StateNotifier<AnalysisStatus> {
     final wallet = _ref.read(walletProvider.notifier);
 
     if (s.usesBackend && !wallet.canSpend()) {
+      final l10n = AppL10n.current;
       final failure = UnknownFailure(
-        AppL10n.current.hintsOutOfHints,
+        _ref.read(remoteConfigProvider).rewardedAds
+            ? l10n.hintsOutOfHintsAds
+            : l10n.hintsOutOfHints,
         code: 'NO_HINTS',
       );
       state = AnalysisError(failure);
@@ -935,13 +946,16 @@ class AnalysisNotifier extends StateNotifier<AnalysisStatus> {
   void _pushOverlayError(Failure failure) {
     final native = _ref.read(nativeSolverProvider);
     if (!native.isSupported) return;
+    final l10n = AppL10n.current;
+    // The panel lies over another app, so it says what to do from there.
+    final (title, detail) = failure.isNoBoard
+        ? (l10n.resultNoBoardTitle, l10n.overlayNoBoardBody)
+        : failure.isOutOfHints
+        ? (l10n.resultOutOfHintsTitle, l10n.overlayOutOfHintsBody)
+        : (l10n.statusAnalysisFailed, failure.message);
     unawaited(
       native
-          .updateOverlay(
-            title: AppL10n.current.statusAnalysisFailed,
-            detail: failure.message,
-            kind: 'error',
-          )
+          .updateOverlay(title: title, detail: detail, kind: 'error')
           .catchError((Object _) {}),
     );
   }

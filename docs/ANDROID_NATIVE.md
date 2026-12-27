@@ -24,7 +24,7 @@ The names must match **exactly** on both sides.
 | `checkOverlayPermission()`          | `bool`    | Whether "Display over other apps" is granted.                                                    |
 | `requestOverlayPermission()`        | `void`    | Opens the system overlay-settings screen.                                                        |
 | `requestScreenCapturePermission()`  | `bool`    | Launches the official `MediaProjection` consent dialog; resolves `true` **iff** the user grants. |
-| `startSolverMode()`                 | `void`    | Requires overlay **and** projection granted; starts the foreground service + floating overlay.   |
+| `startSolverMode({title, detail})`  | `void`    | Requires overlay **and** projection granted; starts the foreground service + floating overlay. With a `title`, the overlay's panel shows it (and `detail`) as a tip until the first tap on the button. |
 | `stopSolverMode()`                  | `void`    | Stops solver mode (overlay + service).                                                            |
 | `isSolverModeRunning()`             | `bool`    | Whether solver mode is currently active.                                                          |
 | `captureScreenshot()`               | `String`  | Absolute path to a saved PNG in app cache. Throws `PlatformException` (with a `code`) on failure. |

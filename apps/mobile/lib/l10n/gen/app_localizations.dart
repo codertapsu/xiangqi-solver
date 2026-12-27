@@ -815,7 +815,7 @@ abstract class AppLocalizations {
   /// No description provided for @hintsPacksUnavailable.
   ///
   /// In en, this message translates to:
-  /// **'Packs aren\'t available yet — create the products in Play Console (or sign in to the Play Store) to enable purchases.'**
+  /// **'Couldn\'t load the packs. Check that you\'re signed in to the Play Store, then try again.'**
   String get hintsPacksUnavailable;
 
   /// No description provided for @hintsPackTitle.
@@ -845,8 +845,14 @@ abstract class AppLocalizations {
   /// No description provided for @hintsOutOfHints.
   ///
   /// In en, this message translates to:
-  /// **'You\'re out of hints — watch an ad or buy a pack to keep analyzing.'**
+  /// **'Buy more to keep analyzing.'**
   String get hintsOutOfHints;
+
+  /// No description provided for @hintsOutOfHintsAds.
+  ///
+  /// In en, this message translates to:
+  /// **'Watch an ad or buy a pack to keep analyzing.'**
+  String get hintsOutOfHintsAds;
 
   /// No description provided for @solverStarted.
   ///
@@ -1717,6 +1723,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'You\'re out of hints'**
   String get resultOutOfHintsTitle;
+
+  /// No description provided for @resultNoBoardTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No board in the picture'**
+  String get resultNoBoardTitle;
+
+  /// No description provided for @resultNoBoardBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Take the screenshot while your game is open, with the whole board in view.'**
+  String get resultNoBoardBody;
+
+  /// No description provided for @overlayTipTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Open your game first'**
+  String get overlayTipTitle;
+
+  /// No description provided for @overlayTipBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Then tap this button to see the best move.'**
+  String get overlayTipBody;
+
+  /// No description provided for @overlayNoBoardBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Open your game first, then tap this button.'**
+  String get overlayNoBoardBody;
+
+  /// No description provided for @overlayOutOfHintsBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Xiangqi Strategist to get more.'**
+  String get overlayOutOfHintsBody;
 
   /// No description provided for @boardSemantics.
   ///

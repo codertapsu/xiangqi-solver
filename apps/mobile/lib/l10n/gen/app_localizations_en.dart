@@ -423,7 +423,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get hintsPacksUnavailable =>
-      'Packs aren\'t available yet — create the products in Play Console (or sign in to the Play Store) to enable purchases.';
+      'Couldn\'t load the packs. Check that you\'re signed in to the Play Store, then try again.';
 
   @override
   String hintsPackTitle(int count) {
@@ -446,8 +446,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get hintsChipTooltip => 'Hints — tap to get more';
 
   @override
-  String get hintsOutOfHints =>
-      'You\'re out of hints — watch an ad or buy a pack to keep analyzing.';
+  String get hintsOutOfHints => 'Buy more to keep analyzing.';
+
+  @override
+  String get hintsOutOfHintsAds =>
+      'Watch an ad or buy a pack to keep analyzing.';
 
   @override
   String get solverStarted => 'Solver Mode started.';
@@ -960,6 +963,26 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get resultOutOfHintsTitle => 'You\'re out of hints';
+
+  @override
+  String get resultNoBoardTitle => 'No board in the picture';
+
+  @override
+  String get resultNoBoardBody =>
+      'Take the screenshot while your game is open, with the whole board in view.';
+
+  @override
+  String get overlayTipTitle => 'Open your game first';
+
+  @override
+  String get overlayTipBody => 'Then tap this button to see the best move.';
+
+  @override
+  String get overlayNoBoardBody =>
+      'Open your game first, then tap this button.';
+
+  @override
+  String get overlayOutOfHintsBody => 'Open Xiangqi Strategist to get more.';
 
   @override
   String boardSemantics(String side, String move) {

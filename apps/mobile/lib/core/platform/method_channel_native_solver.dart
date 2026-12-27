@@ -65,7 +65,11 @@ class MethodChannelNativeSolver implements NativeSolverPlatform {
       _invokeBool('requestScreenCapturePermission');
 
   @override
-  Future<void> startSolverMode() => _invokeVoid('startSolverMode');
+  Future<void> startSolverMode({({String title, String detail})? tip}) =>
+      _invokeVoidArgs('startSolverMode', {
+        'title': tip?.title,
+        'detail': tip?.detail,
+      });
 
   @override
   Future<void> stopSolverMode() => _invokeVoid('stopSolverMode');
