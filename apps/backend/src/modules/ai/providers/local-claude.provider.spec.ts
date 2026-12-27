@@ -286,6 +286,7 @@ describe('LocalClaudeVisionProvider', () => {
       expect(body.system).toBe(LOCAL_CLAUDE_SYSTEM_PROMPT);
       expect(body.system.startsWith(BOARD_EXTRACTION_PROMPT)).toBe(true);
       expect(body.system).toContain('HOW MUCH TO THINK');
+      expect(body.system).toContain('IF A ROW WENT WRONG');
       expect(body.system).toContain('WHAT TO LEAVE OUT');
       expect(body.system).toContain('Read ONLY the image in the latest user message');
       expect(body).not.toHaveProperty('output_config');
@@ -377,6 +378,22 @@ describe('LocalClaudeVisionProvider', () => {
       expect(completed()[0].serverTiming).toBe(timing);
       // Versions that send none leave the field out.
       expect(completed()[1]).not.toHaveProperty('serverTiming');
+    });
+
+    it('logs how many pieces stand where they never can, and nothing else about them', async () => {
+      const slipped = VALID_BOARD.replace('....K....', '..EAKE...'); // the right elephant slipped
+      scriptFetch([message(), message({ text: slipped })]);
+      const provider = new LocalClaudeVisionProvider(configWith(), errorLog);
+
+      await provider.extractBoardState(input);
+      await provider.extractBoardState(input);
+
+      const [good, bad] = loggerLogSpy.mock.calls
+        .map((args: unknown[]) => String(args[0]))
+        .filter((line) => line.startsWith('Local Claude request completed: '))
+        .map((line) => JSON.parse(line.slice(line.indexOf('{'))) as Record<string, unknown>);
+      expect(good).not.toHaveProperty('misplaced');
+      expect(bad.misplaced).toBe(1);
     });
 
     it("logs the answer's token counts and the speed it ran at", async () => {

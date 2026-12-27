@@ -107,6 +107,20 @@ function parseAnswer(text: string): unknown {
   }
 }
 
+/**
+ * The rows of the grid. One with "=" in front replaces the row before it, which
+ * the model saw it got wrong once it was written (IF_A_ROW_WENT_WRONG in the
+ * Local Claude provider asks for that).
+ */
+function rowsOf(grid: string[]): string[] {
+  const rows: string[] = [];
+  for (const entry of grid.map((row) => row.trim())) {
+    if (entry.startsWith('=') && rows.length > 0) rows[rows.length - 1] = entry.slice(1);
+    else rows.push(entry);
+  }
+  return rows;
+}
+
 /** Expand FEN-style digit runs ("2p2c3" -> "..p..c...") some models emit. */
 function expandDigitRuns(line: string): string {
   return line.replace(/[1-9]/g, (d) => '.'.repeat(Number(d)));
@@ -215,7 +229,7 @@ export function parseVisionResponse(rawText: string): ExtractBoardStateResult {
 
   // Preferred: expand the authoritative grid. Fallback: the legacy pieces array.
   const warnings = [...data.warnings];
-  let imagePieces = piecesFromGrid(data.grid, data.confidence);
+  let imagePieces = piecesFromGrid(data.grid && rowsOf(data.grid), data.confidence);
   let canonicalPassthrough: BoardPiece[] = [];
   if (imagePieces === null) {
     if (data.grid != null && data.grid.length > 0 && data.pieces.length === 0) {

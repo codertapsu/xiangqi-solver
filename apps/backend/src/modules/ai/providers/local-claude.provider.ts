@@ -16,6 +16,7 @@ import {
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
 import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
+import { impossiblePieces } from '../../board/standing-points';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { LruCache } from '../../../common/utils/lru-cache';
 import { describeFetchError } from './fetch-error.util';
@@ -81,6 +82,19 @@ EXAMPLE — the complete answer to a clear middlegame screenshot (Red at the bot
 {"boardDetected":true,"grid":["r.eakae.r",".........",".ch...h..","p.p.p.p.p",".........","..P......","P...P.P.P","..H.C.H..",".........","R.EAKAE.R"],"redHomeAtTop":false,"sideToMove":"unknown","confidence":0.97,"warnings":[]}`;
 
 /**
+ * A legal way to correct a slip. The rows are written one after the other, so
+ * the model sees a wrong one only when it is already in the answer. In 6 of the 7
+ * answers that could not be read (of some 2,500, to 2026-12-27) it had then tried
+ * to repair the row: with code (`"....p..".replace?"":""`), a second object, or
+ * an apology in the warnings. Those reads fell back to the slower cloud reader.
+ * parseVisionResponse puts a row marked with "=" in its place. The number of
+ * entries is spelled out because the model otherwise counted the extra one as one
+ * of the ten rows and left the next row out.
+ */
+const IF_A_ROW_WENT_WRONG = `IF A ROW WENT WRONG
+The answer is one plain JSON object, never code: no .replace(), .slice() or .trim(), and no second object. When you notice that the grid row you have just written is wrong, add the right one as an extra entry, with "=" in front: "..EAEAE.R","=..EAKAE.R". It takes the place of the entry before it and is not a row of its own, so the grid then has 11 entries: go on with the next row of the board as usual.`;
+
+/**
  * What not to spend words on. Many answers explained things that hid no piece
  * (last-move markers, highlights, our own app in the picture), which costs
  * thinking, and the app shows those warnings to the user. Replaying eight real
@@ -100,6 +114,8 @@ const WHAT_TO_LEAVE_OUT = `WHAT TO LEAVE OUT
 export const LOCAL_CLAUDE_SYSTEM_PROMPT = `${BOARD_EXTRACTION_PROMPT}
 
 ${HOW_MUCH_TO_THINK}
+
+${IF_A_ROW_WENT_WRONG}
 
 ${WHAT_TO_LEAVE_OUT}
 
@@ -1059,6 +1075,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
 
     const result = this.parseOutput(text, input, settings.model, settings.baseUrl);
     const usage = usageOf(message);
+    const misplaced = impossiblePieces(result.pieces);
     this.logger.log(
       `Local Claude request completed: ${JSON.stringify({
         baseUrl: settings.baseUrl,
@@ -1070,6 +1087,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         // Counts only: a warning can describe what else was on the user's screen.
         warnings: result.warnings.length,
         ...(result.boardDetected ? {} : { boardDetected: false }),
+        ...(misplaced > 0 ? { misplaced } : {}),
       })}`,
     );
     // A conversation now exists, so a folder no read uses can tell whether

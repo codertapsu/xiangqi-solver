@@ -264,3 +264,44 @@ describe('parseVisionResponse — notes that break the JSON', () => {
     expect(() => parseVisionResponse('I cannot read this board.')).toThrow('non-JSON');
   });
 });
+
+describe('parseVisionResponse — a row the model corrected', () => {
+  const rows = ['..eakae..', '.........', '.........', 'p.p...p.p', '.........', '.........'];
+  const read = (...lastRows: string[]) =>
+    parse({
+      boardDetected: true,
+      grid: [...rows, 'P.P...P.P', '.........', '.........', ...lastRows],
+      redHomeAtTop: false,
+    });
+  const right = { file: 6, rank: 0 };
+
+  it('puts the row marked with "=" in the place of the one before it', () => {
+    const { pieces } = read('R..AKE..R', '=R..AK.E.R');
+    expect(find(pieces, 'red', 'elephant')).toMatchObject(right);
+    expect(pieces).toHaveLength(18);
+  });
+
+  it('takes the last of several tries, and a first one of the wrong length', () => {
+    const { pieces } = read('R..AK.E..R', '=R..AKE..R', '=R..AK.E.R');
+    expect(find(pieces, 'red', 'elephant')).toMatchObject(right);
+  });
+
+  it('works in the middle of the board', () => {
+    const { pieces } = parse({
+      boardDetected: true,
+      grid: [...rows.slice(0, 3), '.p.p...p.p', '=p.p...p.p', ...rows.slice(4)].concat([
+        'P.P...P.P',
+        '.........',
+        '.........',
+        'R..AK.E.R',
+      ]),
+      redHomeAtTop: false,
+    });
+    expect(pieces.filter((p) => p.color === 'black' && p.type === 'pawn')).toHaveLength(4);
+  });
+
+  it('still needs ten rows of nine', () => {
+    expect(() => read('R..AK.E..R')).toThrow('malformed board grid');
+    expect(() => read('R..AK.E.R', '=R..AK.E')).toThrow('malformed board grid');
+  });
+});
