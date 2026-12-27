@@ -109,7 +109,11 @@ const NO_GENERAL_MESSAGE: Record<NotationLanguage, Record<MissingGeneral, string
   },
 };
 
-/** The engine gave no move, mostly because a piece was misread. */
+/**
+ * The engine gave no move, mostly because a piece was misread. Goes before the
+ * other warnings, as the app's floating panel shows only the first one when there
+ * is no move.
+ */
 const NO_MOVE_MESSAGE: Record<NotationLanguage, string> = {
   vi: 'Không tính được nước đi cho thế cờ này. Hãy thử chụp lại bàn cờ.',
   en: "The engine couldn't compute a move for this position. Try re-capturing the board.",
@@ -311,7 +315,7 @@ export class AnalysisService {
     const missingGenerals = this.missingGenerals(pieces);
     if (missingGenerals) {
       engineOk = false;
-      warnings.push(NO_GENERAL_MESSAGE[language][missingGenerals]);
+      warnings.unshift(NO_GENERAL_MESSAGE[language][missingGenerals]); // First: see NO_MOVE_MESSAGE.
     } else {
       try {
         const result: EngineBestMoveResult = await this.engineService.getBestMove(
@@ -366,7 +370,7 @@ export class AnalysisService {
         engineOk = false;
         // User-facing warning is brand-neutral and actionable; the engine name +
         // raw error stay in the server log for debugging.
-        warnings.push(NO_MOVE_MESSAGE[language]);
+        warnings.unshift(NO_MOVE_MESSAGE[language]);
         this.logger.warn(`Engine "${engineName}" failed: ${(err as Error).message}`);
       }
     }

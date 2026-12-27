@@ -334,12 +334,17 @@ describe('AnalysisService', () => {
       const result = await run(
         serviceWithExtraction([
           { color: 'red', type: 'king', file: 4, rank: 0 },
-          { color: 'red', type: 'rook', file: 0, rank: 0 }, // no Black king
+          { color: 'red', type: 'rook', file: 0, rank: 0, confidence: 0.9 }, // no Black king
+          { color: 'red', type: 'cannon', file: 0, rank: 0, confidence: 0.4 }, // overlap
         ]),
       );
       expect(result.bestMove).toBeNull();
       expect(result.engine.ok).toBe(false);
-      expect(result.warnings).toContain('Không thấy tướng Đen. Hãy chụp lại cho rõ cả bàn cờ.');
+      // First, before any other warning: the app's floating panel shows only that one.
+      expect(result.warnings).toEqual([
+        'Không thấy tướng Đen. Hãy chụp lại cho rõ cả bàn cờ.',
+        expect.stringMatching(/overlapping/i),
+      ]);
       expect(result.board.pieces.length).toBeGreaterThan(0);
     });
 

@@ -124,7 +124,7 @@ reads to bypass wrapping.
   } | null,
   candidates: Array<bestMove>,   // ranked moves (same shape as bestMove) when engineMultiPv > 1, index 0 = best; [] otherwise
   explanation: string,           // in `language`
-  warnings: string[],            // for the user; without a bestMove, the last one says why, in `language`
+  warnings: string[],            // for the user; without a bestMove, the first one says why, in `language`
   engine: { provider: string, ok: boolean },
   vision: { provider: string, ok: boolean }
 }
