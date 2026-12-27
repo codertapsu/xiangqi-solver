@@ -179,7 +179,7 @@ removes a lot of what older guides assumed.
   user's **own** OpenAI key it's metered at 1 hint per N analyses (`HINTS_OWN_KEY_DIVISOR`).
 - **Install-grant (anti-abuse):** on first launch the app calls `POST /api/hints/claim`
   with a reinstall-stable `x-device-id`; the backend seeds the starting balance
-  (`HINTS_FREE_ON_INSTALL`, default 10) and records the device so uninstall+reinstall
+  (the admin screen's number, else `HINTS_FREE_ON_INSTALL`, default 10) and records the device so uninstall+reinstall
   doesn't re-grant. A manual **"Hint Grants"** allowlist (`grants.json` in
   `HINTS_DATA_DIR`) lets you comp a specific device — users can copy their Device ID
   from **Settings → Privacy → Device ID** and send it to support.

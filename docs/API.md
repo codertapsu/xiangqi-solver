@@ -316,7 +316,7 @@ curl -s -X POST http://localhost:3000/api/analysis/screenshot \
 | 400  | `MISSING_FILE`           | No `screenshot` file in the form.                           |
 | 400  | `FILE_TOO_LARGE`         | Upload exceeds `MAX_UPLOAD_BYTES`.                          |
 | 400  | `UNSUPPORTED_MEDIA_TYPE` | Magic bytes are not a real PNG/JPEG/WebP.                   |
-| 400  | `NO_BOARD_DETECTED`      | Vision found no pieces after board repair.                  |
+| 400  | `NO_BOARD_DETECTED`      | Vision found no pieces after board repair. The message is for the user, in the request's `language`. |
 | 503  | `ENGINE_BUSY`            | Warm engine pool's wait queue is full (>32 waiting).        |
 | 503  | `VISION_UNAVAILABLE`     | The vision backend rejected our credentials (HTTP 401/403), or no key is configured. |
 | 503  | `VISION_API_ERROR`       | Any other vision-API or transport failure.                  |
@@ -388,7 +388,7 @@ nginx/Caddy proxy buffering so stages reach the client live).
    envelope's `{ code, message }` shape:
 
 ```json
-{"stage":"error","error":{"code":"NO_BOARD_DETECTED","message":"No Xiangqi board was detected in the screenshot."}}
+{"stage":"error","error":{"code":"NO_BOARD_DETECTED","message":"No board in this picture. Open your Xiangqi game first, then try again."}}
 ```
 
 **curl (mock mode; `-N` disables curl buffering):**
@@ -425,6 +425,7 @@ running the engine**. Intended for clients that compute the move themselves
 | `screenshot` | image file  | yes      | `image/png`, `image/jpeg`, or `image/webp`; max `MAX_UPLOAD_BYTES` (default **8 MB**). |
 | `provider`   | string enum | no       | `gemini` \| `openai` \| `mock`; omit to use the server's `AI_PROVIDER`. |
 | `sideToMove` | string enum | no       | `red` \| `black` \| `unknown` (authoritative when set).         |
+| `language`   | string enum | no       | `en` \| `vi` \| `zh`; language of a `NO_BOARD_DETECTED` message. Default `vi`. |
 
 **Response payload (`ExtractionResult` — no `bestMove`/`engine`/`explanation`):**
 
@@ -440,7 +441,8 @@ running the engine**. Intended for clients that compute the move themselves
 }
 ```
 
-`400 NO_BOARD_DETECTED` is returned only when no pieces are recognized at all.
+`400 NO_BOARD_DETECTED` is returned only when no pieces are recognized at all. Its message
+is for the user, in `language`: there is no board in the picture, open the game first.
 
 **curl (mock mode):**
 
@@ -497,8 +499,8 @@ next launch without a server restart.
 
 - `ads.*` — which ad formats the app may show, and whether to use the real
   AdMob unit ids (vs Google's test units).
-- `hints.freeOnInstall` — starter hints granted on first install (see
-  `/api/hints/claim`); `hints.ownKeyDivisor` — with the user's **own** OpenAI
+- `hints.freeOnInstall` — starter hints granted on first install (the number
+  `/api/hints/claim` gives); `hints.ownKeyDivisor` — with the user's **own** OpenAI
   key, 1 hint is charged per N analyses (metering is client-side).
 - `onDevice.*` — on-device Pikafish availability, the NNUE net download URL
   (defaults to this backend's own `GET /api/engine/net`), the expected net
@@ -544,7 +546,7 @@ rate cap on top of the global per-IP throttle.
 | --------------- | ------------------------------------ | ---------------------------------------------------------- |
 | `grant`         | the granted amount                   | Device is in the manual "Hint Grants" allowlist — wins on EVERY (re)install while listed. A grant save still waiting for the installed app counts as delivered (see below). |
 | `returning`     | `0`                                  | Device already in the install ledger (no re-grant).        |
-| `first_install` | `HINTS_FREE_ON_INSTALL` (default 10) | Brand-new device; it is recorded in the ledger.            |
+| `first_install` | the admin override's `hints.freeOnInstall`, else `HINTS_FREE_ON_INSTALL` (default 10) | Brand-new device; it is recorded in the ledger. |
 
 The ledger (`installs.json`) and allowlist (`grants.json`) live in
 `HINTS_DATA_DIR` (default `./data`) and are managed via `/api/admin/*`.

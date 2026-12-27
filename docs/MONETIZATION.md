@@ -13,9 +13,10 @@
 > **economics and licensing still hold**.
 
 A **hint** = one cloud board analysis (one OpenAI vision call billed to us).
-New installs get **10 free hints** — the count is server-decided via
-`POST /api/hints/claim` (`HINTS_FREE_ON_INSTALL`, default 10); users earn more by
-watching rewarded ads or buying hint packs. This doc captures the economics, the
+New installs get a few **free hints** — the count is server-decided via
+`POST /api/hints/claim`: the number set in the admin screen (5 since 2026-12-24), else
+`HINTS_FREE_ON_INSTALL` (default 10). Users earn more by watching rewarded ads (while
+those are on) or buying hint packs. This doc captures the economics, the
 licensing decision, and the (current, local) architecture.
 
 > Not legal/financial advice. Confirm cost against the live OpenAI dashboard,
@@ -115,7 +116,8 @@ Priority, highest first:
    and it wins over the ledger.
 2. **`returning`** — device already in the **`installs.json`** ledger → **0**
    (reinstalling doesn't re-grant the free hints).
-3. **`first_install`** — brand-new device → `HINTS_FREE_ON_INSTALL` (default **10**).
+3. **`first_install`** — brand-new device → the admin screen's free-hint number, else
+   `HINTS_FREE_ON_INSTALL` (default **10**).
 
 Both files live in `HINTS_DATA_DIR` (default `./data`) and are written atomically
 (temp + rename). The ledger write **fails closed** — a failed persist rolls back and

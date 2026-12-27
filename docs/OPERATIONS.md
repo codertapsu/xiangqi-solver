@@ -54,7 +54,7 @@ them):
 | `LOCAL_CLAUDE_URL` | `http://127.0.0.1:5612` |
 | `LOCAL_CLAUDE_TOKEN` | the key in `/root/mc-api-test/api-key` (compare by fingerprint, §5) |
 | `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`: then a fresh conversation takes over, prepared in the background with the device's last board (§10) |
-| `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` | `30` (the default, not in `.env`): after 30 minutes without a read, a device's next one starts fresh (§10) |
+| `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` | `30` (the default, not in `.env`): after 30 minutes without a read, a device's conversation is deleted with its screenshots, and its next read starts fresh (§10) |
 | `LOCAL_CLAUDE_TIMEOUT_MS` | `180000` (the JSON endpoints cap a read at 40 s) |
 | `LOCAL_CLAUDE_MODEL` / `_EFFORT` / `_MAX_TOKENS` | `claude-opus-5-5` (`opus[1m]` until 2026-12-22, §9) / `medium` (`high` until 2026-12-20, §9) / `16384` |
 | `LOCAL_CLAUDE_SPEED` | `fast` since 2026-12-20 14:46 UTC: Opus's fast output, paid from the Claude account's usage credits (§9) |
@@ -722,12 +722,14 @@ standard price, and on a Claude plan all of it is paid from the account's usage 
 
 **Since 2026-12-24 09:50 UTC, forgetting a conversation is final** (`mother-claude-server:9aa8549`):
 the DELETE also removes its transcript and every copy of the screenshots in it, within
-seconds. The backend does this for each conversation it is done with (full, unused for 30
-minutes when the device comes back, or a one-off), and tries again for a minute if it fails.
-A device's last conversation of the day has nothing to follow it, so it stays until Claude
-Code removes it after 30 days. `request completed` lines log the thinking tokens
+seconds. The backend does this for each conversation it is done with (full, or a one-off),
+and tries again for a minute if it fails. **Since 2026-12-27 09:18 UTC it also deletes a
+device's conversation 30 minutes after its last read, and all that are left when it
+restarts** (one try each, sent before the process ends). Only a crash can leave one behind;
+Claude Code removes it after 30 days. `request completed` lines log the thinking tokens
 (`usage.thinking`), the number of `warnings` and `boardDetected: false`, so reports don't
-need the transcripts.
+need the transcripts. The empty folder per device and day stays, which is how reports count
+the devices.
 
 **Why keep a conversation at all.** Every board is read on its own. But when the read
 before it was the same game a move or two earlier, Claude thinks for a fraction as long,
@@ -764,7 +766,8 @@ test copies were deleted afterwards):
   20 reads, the backend reads its last board again in a new conversation, in the background.
   The device's next read goes on there, so nobody waits for a conversation's slower first
   read. Until it is ready, reads go on in the full one.
-- **After 30 minutes without a read, a device starts fresh** (§3.2).
+- **After 30 minutes without a read, a device starts fresh** (§3.2), and its old
+  conversation is deleted.
 - **Measured in production** at fast speed on our own drawn game: 2.0 s for a first read on
   the ready process (2.4 s when Claude Code had to start), then 1.0–1.15 s a read. That is
   the best case, a clean board and a quick API. The first real user after the change played
@@ -775,7 +778,8 @@ pause saves up to $0.60 a time.
 
 **Changing it.** `LOCAL_CLAUDE_READS_PER_CONVERSATION=0` and
 `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES=0` in the server `.env` turn the two rules off, which
-leaves one conversation per device and day. The prompt is `LOCAL_CLAUDE_SYSTEM_PROMPT` in
+leaves one conversation per device and day, kept with its screenshots until the backend
+restarts. The prompt is `LOCAL_CLAUDE_SYSTEM_PROMPT` in
 `local-claude.provider.ts`: a change starts a new ready process with the next read. The build
 before all this is `/opt/xiangqi-solver/backups/2026-12-23-before-short-conversations/`.
 
@@ -808,3 +812,30 @@ A reminder in each message as well did not help further. The build before the no
 before it, and testing only a conversation's second read was too optimistic on 2026-12-23.
 Replays matched production: 130 thinking tokens on average, against 141 when the same games
 were played.
+
+---
+
+## 11. New users (2026-12-27)
+
+Eight people who installed between 23 and 27 December sent a picture. Two things stood out:
+
+- **For half of them the first picture had no board in it.** They tapped the floating button
+  before opening their game. The answer was one English sentence. It now comes in the
+  request's `language` (Vietnamese when the app sends none) and says what to do: open the
+  game first, then try again.
+- **Four of the seven who got a board read stopped at exactly 10 boards,** the number of free
+  hints. The admin screen had said 5 since 24 December, but `POST /api/hints/claim`, which
+  sets the app's balance, still used `HINTS_FREE_ON_INSTALL` from the server `.env`. The
+  claim now uses the admin screen's number, the same one `GET /api/config` shows, without a
+  restart. `HINTS_FREE_ON_INSTALL` counts only while the admin screen has no number.
+
+To check the claim, use a made-up device ID, then remove its install record:
+
+```sh
+curl -s -X POST http://127.0.0.1:3000/api/hints/claim -H 'x-device-id: probe-claim-1'
+#   {"success":true,"data":{"hints":5,"source":"first_install"}}
+```
+
+The record goes with `DELETE /api/admin/installs {"deviceId": "probe-claim-1"}` (or in the
+admin screen). The build before this is
+`/opt/xiangqi-solver/backups/2026-12-27-before-new-user-start/`.

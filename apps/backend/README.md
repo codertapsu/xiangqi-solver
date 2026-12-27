@@ -88,7 +88,7 @@ Every variable has a safe mock default (see `.env.example`).
 | `LOCAL_CLAUDE_CLIENT_ID`           | `xiangqi-solver/{deviceId}/{date}` | `X-Client-Id` template: each read's folder in Mother Claude (see below)     |
 | `LOCAL_CLAUDE_TIME_ZONE`           | _(empty)_                      | IANA zone of `{date}`; empty = the backend's own                            |
 | `LOCAL_CLAUDE_READS_PER_CONVERSATION` | `20`                        | Reads a device's conversation takes before a fresh one, prepared in the background, takes over; `0` = no limit |
-| `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` | `30`                      | Minutes without a read after which a device's next one starts a fresh conversation; `0` = never |
+| `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` | `30`                      | Minutes without a read after which a device's conversation is deleted, with its screenshots, and its next read starts a fresh one; `0` = never |
 | `LOCAL_CLAUDE_TIMEOUT_MS`          | `180000`                       | Local Claude request deadline (non-streaming requests cap it at 40 s)       |
 | `VISION_PREPROCESS`                | `true`                         | sharp preprocessing (EXIF rotate + downscale + JPEG) before the vision call |
 | `VISION_IMAGE_SHORT_SIDE`          | `768`                          | Downscale budget: shortest side (px)                                        |
@@ -279,13 +279,15 @@ and recent:
   conversation is then forgotten. Each warm-up is a second reading of a board the user
   already has, so the log warns when the two differ (`read one board two ways`).
 - **Idle.** After `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES` without a read (default 30),
-  the next one starts fresh. Going back to an old conversation loads its whole history
+  the conversation is deleted, with the screenshots in it, and the next read starts
+  fresh. Going back to an old conversation loads its whole history
   first, and past an hour caches it again too: on 2026-12-22 such a read took 9.4 s and
   cost about $0.63, against 2–3 s and under $0.08 for a fresh one. Keep this at or below
   Mother Claude's idle time for `xiangqi-solver/` (30 minutes), after which a
   conversation's process closes anyway.
 - **Restarted.** Which conversation is a device's is kept in memory: after a restart,
-  each device starts fresh once.
+  each device starts fresh once. A backend that is stopped or restarted (SIGINT or
+  SIGTERM) deletes the conversations it had first.
 
 With the default template, the HTTP API page lists each device's day as a client.
 
@@ -425,7 +427,8 @@ tail -f "${LOGS_DIR:-./logs}/$(date -u +%F).log"
 
 Remote config / feature flags served by `GET /api/config` (so the mobile app is
 tunable without a release) live in their own groups — `FEATURE_*` (ads + optional
-UI sections), `HINTS_FREE_ON_INSTALL` / `HINTS_OWN_KEY_DIVISOR` (hint economy),
+UI sections), `HINTS_FREE_ON_INSTALL` / `HINTS_OWN_KEY_DIVISOR` (hint economy; the
+numbers set in the admin screen win, for `POST /api/hints/claim` too),
 `ONDEVICE_*` (on-device engine + NNUE net download), `STORED_SCREENSHOTS_MAX`,
 `APP_ICON_VARIANT`, and `ADMIN_SECRET` (admin write API; empty = disabled).
 See `.env.example` for the full, documented list.

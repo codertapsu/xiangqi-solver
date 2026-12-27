@@ -145,9 +145,10 @@ export const envSchema = z.object({
   // it; the full one is then forgotten (DELETE /v1/conversations/{id}),
   // which newer servers do for good, with its screenshots. 0 = no limit.
   LOCAL_CLAUDE_READS_PER_CONVERSATION: intFromEnv(20, 0, 10_000),
-  // After this many minutes without a read, a device's next one starts a fresh
-  // conversation: resuming an old one is slower, and past an hour much slower and
-  // dearer. Keep it at or below Mother Claude's idle time for the folder. 0 = never.
+  // After this many minutes without a read, a device's conversation is forgotten
+  // and its next read starts a fresh one: resuming an old one is slower, and past an
+  // hour much slower and dearer, and it holds the user's screenshots. Keep it at or
+  // below Mother Claude's idle time for the folder. 0 = never.
   LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES: intFromEnv(30, 0, 1_440),
   // Far shorter than the Codex deadline on purpose: a vision turn should take
   // seconds, and failing fast is what lets the cloud fallback answer while the
