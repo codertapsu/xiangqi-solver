@@ -20,7 +20,7 @@ import { BoardNormalizerService } from '../board/board-normalizer.service';
 import { FenService } from '../board/fen.service';
 import { MoveNotationService } from '../board/move-notation.service';
 import { buildStartPosition } from '../board/start-position';
-import { START_POSITION_FEN } from '../board/xiangqi.types';
+import { BoardPiece, START_POSITION_FEN } from '../board/xiangqi.types';
 
 /** Build a ConfigService stub with mock providers + default engine settings. */
 function buildConfig(): ConfigService {
@@ -205,16 +205,24 @@ describe('AnalysisService', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it('records engine failure (ok:false) when using an unconfigured pikafish engine', async () => {
-      const result = await service.analyzeBoard({
-        sideToMove: 'red',
-        pieces: buildStartPosition(),
-        engineProvider: 'pikafish',
-      });
-      expect(result.engine).toEqual({ provider: 'pikafish', ok: false });
-      expect(result.bestMove).toBeNull();
-      expect(result.warnings.some((w) => /couldn't compute a move/i.test(w))).toBe(true);
-    });
+    it.each([
+      ['vi', 'Không tính được nước đi'],
+      ['en', "couldn't compute a move"],
+      [undefined, 'Không tính được nước đi'],
+    ] as const)(
+      'records engine failure (ok:false) when using an unconfigured pikafish engine (language %s)',
+      async (language, text) => {
+        const result = await service.analyzeBoard({
+          sideToMove: 'red',
+          pieces: buildStartPosition(),
+          engineProvider: 'pikafish',
+          language,
+        });
+        expect(result.engine).toEqual({ provider: 'pikafish', ok: false });
+        expect(result.bestMove).toBeNull();
+        expect(result.warnings).toEqual([expect.stringContaining(text)]);
+      },
+    );
   });
 
   describe('analyzeScreenshot (vision path)', () => {
@@ -331,8 +339,24 @@ describe('AnalysisService', () => {
       );
       expect(result.bestMove).toBeNull();
       expect(result.engine.ok).toBe(false);
-      expect(result.warnings.some((w) => /general/i.test(w))).toBe(true);
+      expect(result.warnings).toContain('Không thấy tướng Đen. Hãy chụp lại cho rõ cả bàn cờ.');
       expect(result.board.pieces.length).toBeGreaterThan(0);
+    });
+
+    it('names the missing general(s) in the language of the request', async () => {
+      const warningsFor = async (pieces: BoardPiece[], language: 'en' | 'vi') =>
+        (
+          await serviceWithExtraction(pieces).analyzeScreenshot({
+            imageBuffer: Buffer.from('x'),
+            mimeType: 'image/png',
+            language,
+          })
+        ).warnings.join(' ');
+      const rook: BoardPiece = { color: 'red', type: 'rook', file: 0, rank: 0 };
+      const blackKing: BoardPiece = { color: 'black', type: 'king', file: 4, rank: 9 };
+      expect(await warningsFor([rook, blackKing], 'en')).toContain("Can't see the Red general.");
+      expect(await warningsFor([rook, blackKing], 'vi')).toContain('Không thấy tướng Đỏ.');
+      expect(await warningsFor([rook], 'vi')).toContain('Không thấy tướng của hai bên.');
     });
 
     it('throws only when no board pieces are detected at all', async () => {

@@ -87,6 +87,35 @@ const NO_BOARD_MESSAGE: Record<NotationLanguage, string> = {
   zh: '图片中没有棋盘。请先打开您的象棋对局，然后重试。',
 };
 
+/** Which general the picture does not show. */
+type MissingGeneral = 'red' | 'black' | 'both';
+
+/** Without both generals there is no position to solve: what is missing, and what to do. */
+const NO_GENERAL_MESSAGE: Record<NotationLanguage, Record<MissingGeneral, string>> = {
+  vi: {
+    red: 'Không thấy tướng Đỏ. Hãy chụp lại cho rõ cả bàn cờ.',
+    black: 'Không thấy tướng Đen. Hãy chụp lại cho rõ cả bàn cờ.',
+    both: 'Không thấy tướng của hai bên. Hãy chụp lại cho rõ cả bàn cờ.',
+  },
+  en: {
+    red: "Can't see the Red general. Capture again with the whole board in view.",
+    black: "Can't see the Black general. Capture again with the whole board in view.",
+    both: "Can't see either general. Capture again with the whole board in view.",
+  },
+  zh: {
+    red: '未看到红帅。请重新截图，确保整个棋盘清晰可见。',
+    black: '未看到黑将。请重新截图，确保整个棋盘清晰可见。',
+    both: '未看到双方的将帅。请重新截图，确保整个棋盘清晰可见。',
+  },
+};
+
+/** The engine gave no move, mostly because a piece was misread. */
+const NO_MOVE_MESSAGE: Record<NotationLanguage, string> = {
+  vi: 'Không tính được nước đi cho thế cờ này. Hãy thử chụp lại bàn cờ.',
+  en: "The engine couldn't compute a move for this position. Try re-capturing the board.",
+  zh: '无法计算此局面的着法。请尝试重新截取棋盘。',
+};
+
 /**
  * Orchestrates the product flow:
  *   (screenshot) vision -> validate + normalize -> FEN -> engine -> explain.
@@ -282,11 +311,7 @@ export class AnalysisService {
     const missingGenerals = this.missingGenerals(pieces);
     if (missingGenerals) {
       engineOk = false;
-      warnings.push(
-        `Could not locate ${missingGenerals}, so the best move was not computed. ` +
-          'Re-capture with a clearer, unobstructed view of the board ' +
-          '(framing just the board with a capture area helps).',
-      );
+      warnings.push(NO_GENERAL_MESSAGE[language][missingGenerals]);
     } else {
       try {
         const result: EngineBestMoveResult = await this.engineService.getBestMove(
@@ -341,9 +366,7 @@ export class AnalysisService {
         engineOk = false;
         // User-facing warning is brand-neutral and actionable; the engine name +
         // raw error stay in the server log for debugging.
-        warnings.push(
-          "The engine couldn't compute a move for this position. Try re-capturing the board.",
-        );
+        warnings.push(NO_MOVE_MESSAGE[language]);
         this.logger.warn(`Engine "${engineName}" failed: ${(err as Error).message}`);
       }
     }
@@ -407,13 +430,13 @@ export class AnalysisService {
     return { pieces, board, fen };
   }
 
-  /** A human phrase for any absent general(s), or null when both are present. */
-  private missingGenerals(pieces: BoardPiece[]): string | null {
+  /** Which general is absent, or null when both are present. */
+  private missingGenerals(pieces: BoardPiece[]): MissingGeneral | null {
     const hasRed = pieces.some((p) => p.type === 'king' && p.color === 'red');
     const hasBlack = pieces.some((p) => p.type === 'king' && p.color === 'black');
     if (hasRed && hasBlack) return null;
-    if (!hasRed && !hasBlack) return 'either general';
-    return hasRed ? 'the Black general' : 'the Red general';
+    if (!hasRed && !hasBlack) return 'both';
+    return hasRed ? 'black' : 'red';
   }
 
   /** Compose a localized, human-friendly explanation of the recommended move. */
