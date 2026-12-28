@@ -110,8 +110,9 @@ Every variable has a safe mock default (see `.env.example`).
 | `RATE_LIMIT_DEVICE_WINDOW_SECONDS` | `86400`                        | Per-device window for the analysis endpoints (`x-device-id` header)         |
 | `RATE_LIMIT_DEVICE_LIMIT`          | `100`                          | Max analysis requests per device per window                                 |
 | `RATE_LIMIT_IP_LIMIT`              | `0`                            | Max analysis requests per source IP per window (always counted); `0` = 5x the device cap |
-| `HINTS_DATA_DIR`                   | `./data`                       | Runtime ledgers and device allowlists                                       |
+| `HINTS_DATA_DIR`                   | `./data`                       | Runtime ledgers, device allowlists and the usage counts (`usage.json`)      |
 | `LOGS_DIR`                         | `./logs`                       | Date-grouped error/failure logs                                             |
+| `LOGS_KEEP_DAYS`                   | `14`                           | Days those logs are kept; `0` = for ever                                    |
 
 ### Device-gated local vision
 

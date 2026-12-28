@@ -389,23 +389,10 @@ pgrep -fl watch-local-claude.py                              # is it running?
 It never prints a key, only its fingerprint, and it keeps the file's mode and owner. It
 doesn't restart anything.
 
-**Back to the Windows PC** (when the server's API is at fault). **Not available since
-2026-12-16:** the Windows PC's API is stopped and the PC is off. This works again only once
-its API, key and tunnel are running as before. Until then the cloud provider answers when
-the server's API fails, and a bad update of the server's API is rolled back by Mother
-Claude, which keeps the previous version as the stopped `mc-api-test-previous` container.
-
-Its settings were saved before the move:
-
-```sh
-ssh root@103.157.205.175 'python3 -I - revert /opt/xiangqi-solver/backups/2026-12-14-before-server-api/.env' \
-  < apps/backend/scripts/ops/switch-local-claude.py
-ssh root@103.157.205.175 'export NVM_DIR=/root/.nvm; . "$NVM_DIR/nvm.sh"; pm2 restart xiangqi-backend'
-```
-
-The Windows PC's HTTP API, its key and its ngrok tunnel must be running as before. Without
-the script, copy that backup over `/opt/xiangqi-solver/apps/backend/.env` (`cp` keeps the
-existing file's mode and owner) and restart.
+**When the server's API is at fault,** the cloud provider answers. A bad update of the API is
+rolled back by the Mother Claude project. The Windows PC that served the reads until
+2026-12-14 is retired (its API is stopped, and its saved settings were deleted on
+2026-12-28): to use such a server again, `switch` to its address and key.
 
 **To the server's API** (what production runs now):
 
@@ -541,7 +528,7 @@ has stayed far below that, at most one read at a time.
 **The switch:** 19:41:44 UTC.
 
 - **The `.env`:** two lines changed, `LOCAL_CLAUDE_URL` and `LOCAL_CLAUDE_TOKEN`. The old
-  file and build are in `/opt/xiangqi-solver/backups/2026-12-14-before-server-api/`.
+  file and build were kept until 2026-12-28.
 - **The grouping check:** a test read landed in its own device's conversation, a new
   device's folder listed none, and the backend logged `keeps reads apart by device`.
 
@@ -727,9 +714,8 @@ and tries again for a minute if it fails. **Since 2026-12-27 09:18 UTC it also d
 device's conversation 30 minutes after its last read, and all that are left when it
 restarts** (one try each, sent before the process ends). Only a crash can leave one behind;
 Claude Code removes it after 30 days. `request completed` lines log the thinking tokens
-(`usage.thinking`), the number of `warnings`, `boardDetected: false` and `misplaced` (§10.2),
-so reports don't need the transcripts. The empty folder per device and day stays, which is how reports count
-the devices.
+(`usage.thinking`), the number of `warnings`, `boardDetected: false` and `misplaced` (§10.2).
+Usage is counted in a file of its own (§12), so no transcript, folder or log is needed for it.
 
 **Why keep a conversation at all.** Every board is read on its own. But when the read
 before it was the same game a move or two earlier, Claude thinks for a fraction as long,
@@ -780,8 +766,8 @@ pause saves up to $0.60 a time.
 `LOCAL_CLAUDE_FRESH_AFTER_IDLE_MINUTES=0` in the server `.env` turn the two rules off, which
 leaves one conversation per device and day, kept with its screenshots until the backend
 restarts. The prompt is `LOCAL_CLAUDE_SYSTEM_PROMPT` in
-`local-claude.provider.ts`: a change starts a new ready process with the next read. The build
-before all this is `/opt/xiangqi-solver/backups/2026-12-23-before-short-conversations/`.
+`local-claude.provider.ts`: a change starts a new ready process with the next read. The code
+before all this is commit `d8140a9`.
 
 ### 10.1 Our own app in the picture (2026-12-24)
 
@@ -805,8 +791,8 @@ Eight real games replayed in order (follow-up reads, standard speed):
 | Before the note | 44% | 91 tokens | 196 tokens | 55 of 55 |
 | With it | 5% | 75 | 158 | 55 of 55 |
 
-A reminder in each message as well did not help further. The build before the note is
-`/opt/xiangqi-solver/backups/2026-12-24-before-warnings-note/`.
+A reminder in each message as well did not help further. The code before the note is
+commit `b9a2510`.
 
 **How to test a prompt:** replay whole games in order. A follow-up read depends on the reads
 before it, and testing only a conversation's second read was too optimistic on 2026-12-23.
@@ -849,7 +835,7 @@ finger, glare or blur over a piece. Standard speed, effort `medium`:
   row that is too short or left out (the one unreadable answer in the table) still goes to the
   cloud reader. A note with an unescaped quotation mark no longer costs the board either.
 
-The build before this is `/opt/xiangqi-solver/backups/2026-12-28-before-vietnamese-notes/`.
+The code before this is commit `6f47465`.
 
 ---
 
@@ -877,5 +863,47 @@ curl -s -X POST http://127.0.0.1:3000/api/hints/claim -H 'x-device-id: probe-cla
 ```
 
 The record goes with `DELETE /api/admin/installs {"deviceId": "probe-claim-1"}` (or in the
-admin screen). The build before this is
-`/opt/xiangqi-solver/backups/2026-12-27-before-new-user-start/`.
+admin screen). The code before this is
+commit `468e7c8`.
+
+---
+
+## 12. Usage and disk space (2026-12-28)
+
+**The report:**
+
+```sh
+python3 -I apps/backend/scripts/ops/usage-report.py             # the last 14 days
+python3 -I apps/backend/scripts/ops/usage-report.py --days 60
+```
+
+It prints a line per day (phones, pictures, speed, credits, installs), the totals, how far
+the newest phones got, and the server's health. The admins' own phones (`data/admins.json`)
+are left out of the users' numbers and shown apart, because their reads cost credits too.
+
+**Where the numbers come from.** The backend counts in `data/usage.json`, a line per Vietnam
+day of a few hundred bytes. Phones are the first 8 hex of a SHA-256: no device ID, picture or
+board is stored. What the fields mean is in `src/modules/usage/usage.store.ts`. Test devices
+(`x-device-id: probe-…`) are not counted. The file can be edited by hand while the backend
+runs (write a copy, then rename it): it is read again for every change. A file that isn't
+valid JSON is left alone and nothing is counted, with a WARN `Usage was not recorded` in the
+log. The days up to 2026-12-28 were converted from the logs.
+
+**Installs** come from `data/installs.log`. About a third of the entries have a random UUID
+instead of a device ID, which means a device without DRM. They come with our uploads to
+Google Play and none has read a board since 15 December, so they are most likely Google's
+test machines. The report counts them apart.
+
+**What is kept on the server, and for how long:**
+
+| What | Kept |
+| --- | --- |
+| `data/` (admins, grants, installs, overrides, usage) | for good, about 70 KB |
+| `logs/YYYY-MM-DD.log` (failed requests, nearly all of them scanners) | 14 days, `LOGS_KEEP_DAYS`; the backend deletes older ones |
+| `/root/.pm2/logs/xiangqi-backend-*.log` | `/etc/logrotate.d/xiangqi-backend`: weekly or at 5 MB, two old ones, compressed |
+| `backups/` (a `dist` before each deploy) | the last two; delete older ones when adding one. Any older build can be made again from its commit |
+| `engine/` | the two nets (the server's engine uses `pikafish.nnue`, phones download `master-net.nnue`) and the build this CPU uses, `pikafish-avx2`; the other builds are in the engine's release |
+| `node_modules/` | production dependencies only |
+| Conversations with screenshots | 30 minutes after the last read (§10) |
+
+That is about 200 MB in all, nearly all of it the nets and `node_modules`.
