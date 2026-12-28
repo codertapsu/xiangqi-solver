@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { ErrorLogService } from '../../logging/error-log.service';
 import { ExtractBoardStateInput } from '../ai-provider.interface';
 import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
+import { UsageStore } from '../../usage/usage.store';
 import { isReadFailure } from '../local-vision.gate';
 import { LocalClaudeGroupingCheck } from './local-claude-grouping.check';
 import { LOCAL_CLAUDE_SYSTEM_PROMPT, LocalClaudeVisionProvider } from './local-claude.provider';
@@ -751,6 +752,36 @@ describe('LocalClaudeVisionProvider', () => {
         const warmedUp = logged.find((l) => l.startsWith('Local Claude warm-up completed: '));
         expect(warmedUp).toContain(`"conversationId":"${CONV_B}"`);
         expect(warmedUp).toContain('"differingSquares":0');
+      });
+
+      it('counts what each reading used, and which one prepared a conversation', async () => {
+        const usage = { input_tokens: 2, output_tokens: 120, speed: 'fast' };
+        const serverTiming = 'mc;dur=2, ttft;dur=812;desc="first token", total;dur=1300';
+        scriptFetch([
+          message({ conversationId: CONV_A, usage, serverTiming }),
+          message({ conversationId: CONV_A, usage, text: 'not a board' }),
+          message({ conversationId: CONV_A, usage, serverTiming }),
+          message({ conversationId: CONV_B, usage, serverTiming }), // The warm-up.
+          deleted(CONV_A),
+        ]);
+        const used = jest.fn();
+        const provider = new LocalClaudeVisionProvider(configWith(fullAt2), errorLog, undefined, {
+          used,
+        } as unknown as UsageStore);
+
+        await provider.extractBoardState(input);
+        await expect(provider.extractBoardState(input)).rejects.toThrow();
+        await provider.extractBoardState(input);
+        await settle();
+
+        const tokens = expect.objectContaining({ input: 2, output: 120 }) as unknown;
+        const reading = { tokens, speed: 'fast', firstTokenMs: 812, prepared: false };
+        expect(used.mock.calls).toEqual([
+          [DEVICE, reading],
+          [DEVICE, { ...reading, firstTokenMs: undefined }], // Paid for, although it held no board.
+          [DEVICE, reading],
+          [DEVICE, { ...reading, prepared: true }],
+        ]);
       });
 
       it('goes on in the full one, without waiting, until the next one is ready', async () => {

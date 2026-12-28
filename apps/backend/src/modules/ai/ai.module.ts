@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { BoardModule } from '../board/board.module';
+import { UsageModule } from '../usage/usage.module';
 import { AiService } from './ai.service';
 import { ImagePreprocessService } from './image-preprocess.service';
 import { MockVisionProvider } from './providers/mock-vision.provider';
@@ -22,7 +23,7 @@ import { LocalVisionGate } from './local-vision.gate';
  * after a bridge failure and the cap on reads in flight hold across requests.
  */
 @Module({
-  imports: [BoardModule],
+  imports: [BoardModule, UsageModule],
   providers: [
     AiService,
     ImagePreprocessService,

@@ -257,6 +257,8 @@ export const envSchema = z.object({
   // keep it on a persistent volume in production (it survives `rsync --delete`
   // via the --exclude in scripts/build-release.sh).
   LOGS_DIR: z.string().default('./logs'),
+  // Days these logs are kept: older files are deleted once a day. 0 = for ever.
+  LOGS_KEEP_DAYS: intFromEnv(14, 0, 3_650),
 
   // ---------------------------------------------------------------------------
   // Remote config / feature flags — served by GET /api/config so the app's

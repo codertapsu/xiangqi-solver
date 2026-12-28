@@ -1,13 +1,13 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigService } from '@nestjs/config';
 import { ErrorLogService } from './error-log.service';
 
 /** ConfigService stub that returns the given logs dir for `app.logging`. */
-function configWithDir(dir: string): ConfigService {
+function configWithDir(dir: string, keepDays = 0): ConfigService {
   return {
-    get: (key: string) => (key === 'app.logging' ? { dir } : undefined),
+    get: (key: string) => (key === 'app.logging' ? { dir, keepDays } : undefined),
   } as unknown as ConfigService;
 }
 
@@ -56,6 +56,33 @@ describe('ErrorLogService', () => {
     expect(lines).toHaveLength(2);
     expect((JSON.parse(lines[0]) as { category: string }).category).toBe('request');
     expect((JSON.parse(lines[1]) as { category: string }).category).toBe('vision-invalid');
+  });
+
+  it('deletes its files older than the days to keep, and nothing else', async () => {
+    const dayFile = (daysAgo: number): string =>
+      `${new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10)}.log`;
+    for (const name of [dayFile(200), dayFile(15), dayFile(14), dayFile(1), 'notes.txt', '1.log']) {
+      await writeFile(join(dir, name), 'x\n');
+    }
+    const service = new ErrorLogService(configWithDir(dir, 14));
+    service.log('request', { message: 'a' });
+    await service.flush();
+    const left = [dayFile(14), dayFile(1), dayFile(0), 'notes.txt', '1.log'].sort();
+    expect((await readdir(dir)).sort()).toEqual(left);
+
+    // Once a day is enough.
+    await writeFile(join(dir, dayFile(200)), 'x\n');
+    service.log('request', { message: 'b' });
+    await service.flush();
+    expect(await readdir(dir)).toContain(dayFile(200));
+  });
+
+  it('keeps every file with 0 days to keep', async () => {
+    await writeFile(join(dir, '2026-01-01.log'), 'x\n');
+    const service = new ErrorLogService(configWithDir(dir, 0));
+    service.log('request', { message: 'a' });
+    await service.flush();
+    expect(await readdir(dir)).toContain('2026-01-01.log');
   });
 
   it('creates the logs directory on first write', async () => {

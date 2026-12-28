@@ -10,6 +10,7 @@ import { LocalCodexVisionProvider } from './providers/local-codex.provider';
 import { LocalClaudeVisionProvider } from './providers/local-claude.provider';
 import { LocalCodexVisionAllowlist } from './local-codex-vision.allowlist';
 import { LocalVisionGate } from './local-vision.gate';
+import { UsageStore } from '../usage/usage.store';
 import { ExtractBoardStateInput, ExtractBoardStateResult } from './ai-provider.interface';
 
 function buildConfig(ai: Record<string, unknown> = { provider: 'mock' }): ConfigService {
@@ -450,6 +451,7 @@ describe('AiService Local Codex device routing', () => {
       ...(options.maxConcurrent ? { localVisionMaxConcurrent: options.maxConcurrent } : {}),
     });
     const gate = new LocalVisionGate(config);
+    const usage = { answered: jest.fn(), failed: jest.fn() };
     const service = new AiService(
       config,
       identityPreprocess,
@@ -461,8 +463,9 @@ describe('AiService Local Codex device routing', () => {
       claude as unknown as LocalClaudeVisionProvider,
       allowlist as unknown as LocalCodexVisionAllowlist,
       gate,
+      usage as unknown as UsageStore,
     );
-    return { service, local, claude, standard, allowlist, gate };
+    return { service, local, claude, standard, allowlist, gate, usage };
   }
 
   const input: ExtractBoardStateInput = {
@@ -481,6 +484,42 @@ describe('AiService Local Codex device routing', () => {
     expect(standard.calls).toBe(0);
     expect(outcome.providerName).toBe('local-codex');
     expect(outcome.result.warnings).toContain('from local-codex');
+  });
+
+  it('counts each answered picture once for the operator, and which reader answered', async () => {
+    const options = { allowed: true, selected: 'claude' as const, localFails: false };
+    const { service, usage } = setup(options);
+    const routing = { deviceId: 'device-allowed' };
+    await service.extractBoardStateForRequest(input, undefined, routing);
+    expect(usage.answered).toHaveBeenCalledTimes(1);
+    const [device, read] = usage.answered.mock.calls[0] as [string, Record<string, unknown>];
+    expect(device).toBe('device-allowed');
+    expect(read).toEqual({
+      ms: expect.any(Number) as number,
+      board: true,
+      notes: 1,
+      misplaced: 0,
+      cloud: false,
+    });
+
+    options.localFails = true;
+    const other = { ...input, imageBuffer: Buffer.from('another-image') };
+    await service.extractBoardStateForRequest(other, undefined, routing);
+    expect(usage.answered).toHaveBeenCalledTimes(2);
+    expect(usage.answered).toHaveBeenLastCalledWith(
+      'device-allowed',
+      expect.objectContaining({ cloud: true }),
+    );
+    expect(usage.failed).not.toHaveBeenCalled();
+  });
+
+  it('counts a picture nobody could read', async () => {
+    const { service, usage, standard } = setup({ allowed: true, localFails: true });
+    jest.spyOn(standard, 'extractBoardState').mockRejectedValue(new Error('cloud down'));
+    const reading = service.extractBoardStateForRequest(input, undefined, { deviceId: 'device-x' });
+    await expect(reading).rejects.toThrow('cloud down');
+    expect(usage.failed).toHaveBeenCalledWith('device-x');
+    expect(usage.answered).not.toHaveBeenCalled();
   });
 
   it('uses the normally resolved provider when the device is not allowlisted', async () => {

@@ -1,4 +1,4 @@
-import { appendFile, mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -30,6 +30,9 @@ export interface ErrorLogFields {
  *  - the OpenAI provider — request failures + unparseable ("can't extract the
  *    screenshot") responses, with diagnostic detail.
  *
+ * Files older than LOGS_KEEP_DAYS are deleted, once a day: most entries are
+ * strangers' scans of a public server, and nobody reads them months later.
+ *
  * Guarantees: it NEVER throws into the request path (a logging failure is
  * swallowed and surfaced to the console only), and callers MUST NOT pass secrets
  * (API keys) or raw image bytes.
@@ -38,23 +41,31 @@ export interface ErrorLogFields {
 export class ErrorLogService {
   private readonly logger = new Logger(ErrorLogService.name);
   private readonly dir: string;
+  private readonly keepDays: number;
   private ensured = false;
+  /** The day old files were last deleted. */
+  private prunedOn = '';
   /** Tail of the serialized write chain, so callers/tests/shutdown can await it. */
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(config: ConfigService) {
-    this.dir = config.get<AppConfig['logging']>('app.logging')?.dir ?? './logs';
+    const logging = config.get<AppConfig['logging']>('app.logging');
+    this.dir = logging?.dir ?? './logs';
+    this.keepDays = logging?.keepDays ?? 0;
   }
 
   /** Append a structured entry to today's log file. Fire-and-forget. */
   log(category: ErrorLogCategory, fields: ErrorLogFields): void {
     const now = new Date();
     const line = `${JSON.stringify({ ts: now.toISOString(), category, ...fields })}\n`;
-    const file = join(this.dir, `${now.toISOString().slice(0, 10)}.log`);
+    const day = now.toISOString().slice(0, 10);
+    const file = join(this.dir, `${day}.log`);
     // Serialize writes so lines land in call order and the first-write mkdir
     // isn't raced by a concurrent write. `append` never rejects (it swallows),
     // so the chain stays alive.
-    this.writeChain = this.writeChain.then(() => this.append(file, line));
+    this.writeChain = this.writeChain
+      .then(() => this.append(file, line))
+      .then(() => this.deleteOldFiles(day));
   }
 
   /** Await all queued writes (tests / graceful shutdown). */
@@ -72,6 +83,23 @@ export class ErrorLogService {
       await appendFile(file, line, 'utf8');
     } catch (err) {
       this.logger.warn(`Could not write error log: ${(err as Error).message}`);
+    }
+  }
+
+  private async deleteOldFiles(today: string): Promise<void> {
+    if (this.keepDays <= 0 || this.prunedOn === today) return;
+    this.prunedOn = today;
+    const oldest = new Date(Date.parse(today) - this.keepDays * 86_400_000);
+    const keepFrom = `${oldest.toISOString().slice(0, 10)}.log`;
+    try {
+      for (const name of await readdir(this.dir)) {
+        // Only our own daily files; ISO dates compare as text.
+        if (/^\d{4}-\d{2}-\d{2}\.log$/.test(name) && name < keepFrom) {
+          await rm(join(this.dir, name), { force: true });
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Could not delete old error logs: ${(err as Error).message}`);
     }
   }
 }

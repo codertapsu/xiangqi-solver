@@ -17,6 +17,7 @@ import { BOARD_EXTRACTION_PROMPT } from '../prompts/board-extraction.prompt';
 import { perReadText } from '../prompts/per-read.prompt';
 import { parseVisionResponse } from '../vision-response.schema';
 import { impossiblePieces } from '../../board/standing-points';
+import { TokenCounts, UsageStore } from '../../usage/usage.store';
 import { ErrorLogFields, ErrorLogService } from '../../logging/error-log.service';
 import { LruCache } from '../../../common/utils/lru-cache';
 import { describeFetchError } from './fetch-error.util';
@@ -375,6 +376,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
     private readonly errorLog: ErrorLogService,
     /** Told of every answered read; see LocalClaudeGroupingCheck. */
     @Optional() private readonly groupingCheck?: LocalClaudeGroupingCheck,
+    @Optional() private readonly usage?: UsageStore,
   ) {}
 
   /**
@@ -675,6 +677,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
         { clientId },
         { quiet: true },
       );
+      this.countUse(exchange, input.deviceId, true);
       const again = this.boardIn(exchange);
       const id = exchange.conversationId;
       if (!exchange.ok || !id || !again) {
@@ -1005,6 +1008,19 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
     );
   }
 
+  /** Adds what an answer used to the operator's usage file, even if it holds no usable board. */
+  private countUse(exchange: Exchange, deviceId: string | undefined, prepared = false): void {
+    const used = isRecord(exchange.payload) ? usageOf(exchange.payload) : undefined;
+    if (!used) return;
+    const firstToken = /\bttft;dur=(\d+)/.exec(exchange.serverTiming ?? '')?.[1];
+    this.usage?.used(deviceId, {
+      tokens: used as Partial<TokenCounts>,
+      speed: used.speed as string | undefined,
+      firstTokenMs: firstToken === undefined ? undefined : Number(firstToken),
+      prepared,
+    });
+  }
+
   /** Judges an answer: a board, or a typed failure. */
   private answer(
     exchange: Exchange,
@@ -1023,6 +1039,7 @@ export class LocalClaudeVisionProvider implements AiVisionProvider, OnModuleDest
       ...(exchange.requestId ? { requestId: exchange.requestId } : {}),
     };
     const message = isRecord(exchange.payload) ? (exchange.payload as ClaudeMessage) : undefined;
+    this.countUse(exchange, input.deviceId);
     if (!message || !Array.isArray(message.content)) {
       throw this.failure(
         'Local Claude did not answer with a message.',

@@ -103,6 +103,8 @@ export interface AppConfig {
   /** Date-grouped error/failure logs. */
   logging: {
     dir: string;
+    /** Days the files are kept; 0 = for ever. */
+    keepDays: number;
   };
   rateLimit: {
     ttlSeconds: number;
@@ -214,6 +216,7 @@ export function configuration(): { app: AppConfig } {
     },
     logging: {
       dir: env.LOGS_DIR,
+      keepDays: env.LOGS_KEEP_DAYS,
     },
     rateLimit: {
       ttlSeconds: env.RATE_LIMIT_TTL,

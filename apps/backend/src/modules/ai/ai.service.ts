@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AppConfig } from '../../config/configuration';
 import { LruCache } from '../../common/utils/lru-cache';
@@ -17,6 +17,8 @@ import { LocalCodexVisionProvider } from './providers/local-codex.provider';
 import { LocalClaudeVisionProvider } from './providers/local-claude.provider';
 import { LocalCodexVisionAllowlist } from './local-codex-vision.allowlist';
 import { LocalVisionGate, LocalVisionSkipReason } from './local-vision.gate';
+import { impossiblePieces } from '../board/standing-points';
+import { UsageStore } from '../usage/usage.store';
 
 export type AiProviderName = 'gemini' | 'openai' | 'apikeyfun' | 'mock';
 
@@ -117,6 +119,7 @@ export class AiService {
     // is selected, so it is still read from local-codex-vision-devices.json.
     private readonly localVisionAllowlist: LocalCodexVisionAllowlist,
     private readonly localVisionGate: LocalVisionGate,
+    @Optional() private readonly usage?: UsageStore,
   ) {}
 
   /** Resolve the configured default provider name. */
@@ -185,6 +188,35 @@ export class AiService {
   }
 
   /**
+   * Reads a user's picture (see {@link readForRequest}) and counts it for the
+   * operator: how long the user waited, and which reader answered.
+   */
+  async extractBoardStateForRequest(
+    input: ExtractBoardStateInput,
+    provider?: AiProviderName,
+    routing: LocalVisionRouting = {},
+  ): Promise<VisionExtractionOutcome> {
+    const startedAt = Date.now();
+    try {
+      const outcome = await this.readForRequest(input, provider, routing);
+      const { result, providerName } = outcome;
+      if (providerName !== 'mock') {
+        this.usage?.answered(routing.deviceId, {
+          ms: Date.now() - startedAt,
+          board: result.boardDetected,
+          notes: result.warnings.length,
+          misplaced: impossiblePieces(result.pieces),
+          cloud: !(providerName in LOCAL_PROVIDER_LABELS),
+        });
+      }
+      return outcome;
+    } catch (err) {
+      this.usage?.failed(routing.deviceId);
+      throw err;
+    }
+  }
+
+  /**
    * Device-aware request path used by screenshot endpoints. Who tries the
    * selected local bridge first is AI_LOCAL_VISION_DEVICES: the devices in the
    * allowlist (see [LocalCodexVisionAllowlist]; the default), or every device
@@ -201,10 +233,10 @@ export class AiService {
    * opt themselves in by posting a provider name. Only the operator's
    * allowlist or AI_LOCAL_VISION_DEVICES can.
    */
-  async extractBoardStateForRequest(
+  private async readForRequest(
     input: ExtractBoardStateInput,
-    provider?: AiProviderName,
-    routing: LocalVisionRouting = {},
+    provider: AiProviderName | undefined,
+    routing: LocalVisionRouting,
   ): Promise<VisionExtractionOutcome> {
     const standard = this.resolve(provider);
     const local = this.localProvider();
