@@ -905,5 +905,6 @@ test machines. The report counts them apart.
 | `engine/` | the two nets (the server's engine uses `pikafish.nnue`, phones download `master-net.nnue`) and the build this CPU uses, `pikafish-avx2`; the other builds are in the engine's release |
 | `node_modules/` | production dependencies only |
 | Conversations with screenshots | 30 minutes after the last read (§10) |
+| The whole server's system log (journal) | 500 MB, `/etc/systemd/journald.conf.d/size.conf` since 2026-12-29; it had grown to 3.9 GB, two thirds of it strangers' login attempts |
 
 That is about 200 MB in all, nearly all of it the nets and `node_modules`.
